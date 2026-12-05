@@ -1,0 +1,3 @@
+-keep class com.google.ai.edge.litertlm.** { *; }
+-keep class com.edgebridge.ai.engine.llamacpp.LlamaNativeBridge { *; }
+-keep class com.edgebridge.ai.openai.** { *; }
