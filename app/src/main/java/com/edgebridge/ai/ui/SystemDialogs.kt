@@ -73,8 +73,9 @@ fun AboutDialog(
                     "Сервер",
                     if (serverStatus.isRunning) "Запущен (${serverStatus.boundUrl})" else "Остановлен (${serverConfig.baseUrl()})"
                 )
-                InfoLine("Активная модель", runtimeState.loadedModelId ?: "Не загружена")
-                InfoLine("Бэкенд / Ускоритель", "${runtimeState.activeEngine?.displayName ?: "—"} / ${runtimeState.activeAccelerator ?: "—"}")
+                InfoLine("LLM слот", "${runtimeState.loadedLlmModelId ?: "Не загружена"} (${runtimeState.llmAccelerator ?: "—"})")
+                InfoLine("Embedding слот", "${runtimeState.loadedEmbeddingModelId ?: "Не загружен"} (${runtimeState.embeddingAccelerator ?: "—"})")
+                InfoLine("Автосуммаризация", if (serverConfig.autoSummarizeContext) "Вкл (${(serverConfig.summarizeThresholdRatio * 100).toInt()}%)" else "Выкл")
                 InfoLine("Установлено моделей", "$modelCount")
                 InfoLine("RAM свободно / всего", "${memory.availableMb} MB / ${memory.totalMb} MB")
                 backendAvailability.forEach { (id, info) ->
@@ -88,7 +89,8 @@ fun AboutDialog(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    "• Модели: локальные .litertlm/.gguf файлы и Hugging Face Hub API (https://huggingface.co/api/models).\n" +
+                    "• Модели: локальные .litertlm / .tflite / .gguf файлы и Hugging Face Hub API (https://huggingface.co/api/models).\n" +
+                        "• Инструменты: системный статус устройства, fetch_webpage (DuckDuckGo Lite / Google News RSS / прямые URL) и опциональный MCP мост Titanium Browser (127.0.0.1:8775/mcp).\n" +
                         "• Разрешения: INTERNET (локальный loopback и загрузка моделей), FOREGROUND_SERVICE / FOREGROUND_SERVICE_DATA_SYNC, POST_NOTIFICATIONS, WAKE_LOCK.",
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -144,32 +146,23 @@ fun HelpDialog(
             ) {
                 HelpSection(
                     title = "1. Быстрый старт",
-                    body = "Откройте вкладку «Модели» и импортируйте локальный файл .litertlm (например, Gemma 4 E2B/E4B) или скачайте его напрямую из Hugging Face (litert-community). Для закрытых моделей Gemma укажите свой Hugging Face Token на вкладке «Сервер»."
+                    body = "Откройте вкладку «Модели» и установите рекомендованный комплект в 1 нажатие: Gemma 4 E2B (.litertlm) для чата и EmbeddingGemma 2 270M (.litertlm) для эмбеддингов (обе открыты без HF Token). Также поддерживаются .tflite (с автоматическим скачиванием sentencepiece.model) и .gguf."
                 )
                 HelpSection(
-                    title = "2. Запуск OpenAI-сервера",
-                    body = "На вкладке «Сервер» нажмите «Запустить сервер». Foreground-сервис поднимет локальный HTTP/SSE сервер на ${serverConfig.baseUrl()}. Для стабильной работы в фоне отключите оптимизацию батареи для EdgeBridge AI в настройках Android."
+                    title = "2. Одновременная загрузка и автосуммаризация",
+                    body = "EdgeBridge AI держит в памяти 2 независимых слота одновременно: 1 LLM-модель и 1 Embedding-модель без перезагрузки при RAG-запросах. При приближении диалога к порогу контекста (по умолчанию 72% от maxContextTokens) старые реплики автоматически сжимаются и кэшируются."
                 )
                 HelpSection(
-                    title = "3. Подключение других Android-приложений",
-                    body = "В клиентском приложении (чат, агент, IDE, переводчик) укажите:\n" +
+                    title = "3. Чат и MCP мост браузера Titanium",
+                    body = "На вкладке «Чат» нажмите значок настроек (ползунки), чтобы включить/выключить Thinking, данные устройства, fetch_webpage и MCP-мост Titanium Browser (http://127.0.0.1:8775). На вкладке «Сервер» можно задать URL моста и Bearer-токен (.bridge_token)."
+                )
+                HelpSection(
+                    title = "4. Подключение других Android-приложений",
+                    body = "Запустите сервер на вкладке «Сервер» и укажите в клиентском приложении:\n" +
                         "• Base URL: ${serverConfig.baseUrl()}\n" +
                         "• API Key: ${if (serverConfig.apiKeyEnabled) serverConfig.apiKey else "любой (или включите проверку Bearer-ключа)"}\n" +
                         "• Model: ID модели из /v1/models или \"default\"\n" +
-                        "Примечание: если клиент работает под Android 9+, в его network_security_config должно быть разрешено HTTP-подключение к 127.0.0.1."
-                )
-                HelpSection(
-                    title = "4. Полный функционал моделей",
-                    body = "• Streaming (SSE): stream: true.\n" +
-                        "• Thinking / Reasoning: enable_thinking: true или reasoning_effort (\"low\"/\"medium\"/\"high\") — ход мыслей возвращается в поле reasoning_content.\n" +
-                        "• Vision & Audio: передавайте image_url (data:image/...;base64,...) или input_audio в массиве content.\n" +
-                        "• Function Calling (Tools): передавайте tools + tool_choice — сервер вернёт finish_reason=\"tool_calls\" и примет role=\"tool\" обратно.\n" +
-                        "• Structured Output: response_format (json_object или json_schema).\n" +
-                        "• Embeddings: POST /v1/embeddings для embedding-моделей (.litertlm)."
-                )
-                HelpSection(
-                    title = "5. Второй бэкенд (llama.cpp / GGUF)",
-                    body = "Парсер заголовков GGUF работает сразу и отображает архитектуру, квантизацию и размер контекста. Чтобы включить сам инференс GGUF через llama.cpp, поместите исходники llama.cpp в app/src/main/cpp/third_party/llama.cpp и соберите нативную библиотеку libedgebridge_llama.so."
+                        "Эндпоинты: /v1/chat/completions (SSE, Thinking, Vision, Audio, Tools, JSON Schema), /v1/completions и /v1/embeddings."
                 )
             }
         },
@@ -195,22 +188,27 @@ private fun HelpSection(title: String, body: String) {
     }
 }
 
-private const val APP_EMBEDDED_README = """# EdgeBridge AI
+private const val APP_EMBEDDED_README = """# EdgeBridge AI (v1.0.7)
 
-Локальный OpenAI-совместимый сервер инференса для Android.
+Локальный OpenAI-совместимый сервер инференса для Android с двумя резидентными слотами (LLM + Embedding), локальным SQLite RAG, памятью опыта, навыками, автосуммаризацией контекста и встроенным чатом с MCP.
 
-## Движки
-1. LiteRT-LM (основной): .litertlm / .task (Gemma 4 E2B/E4B, Gemma 3, Qwen, Llama, Phi, EmbeddingGemma). Поддержка NPU (Qualcomm/MediaTek/Tensor), GPU (OpenCL) и CPU (XNNPACK).
-2. llama.cpp (второй бэкенд): GGUF-парсер заголовков + JNI-контракт libedgebridge_llama.so.
+## Движки и форматы
+1. LiteRT-LM (основной): .litertlm / .task (Gemma 4 E2B/E4B, Gemma 3, EmbeddingGemma 2). NPU / GPU / CPU.
+2. LiteRT TFLite (.tflite): TFLite Interpreter (STRING и token IDs с SentencePieceTokenizer).
+3. llama.cpp (.gguf): GGUF-парсер + JNI-библиотека libedgebridge_llama.so.
 
 ## Эндпоинты (127.0.0.1:8080)
 - GET  /health
-- GET  /v1/models
-- GET  /v1/models/{id}
+- GET  /v1/models, /v1/models/{id}
 - POST /v1/chat/completions (SSE stream, reasoning_content, vision, audio, tools, json_schema)
 - POST /v1/completions
-- POST /v1/embeddings
+- POST /v1/embeddings (.litertlm / .tflite / .gguf)
+- POST /v1/knowledge/ingest, /v1/knowledge/search
+- GET/POST /v1/knowledge/lessons, /v1/knowledge/skills, /v1/knowledge/stats
+- POST /v1/files/save (сохранение файлов в Download/EdgeBridgeAI/)
+- GET  /v1/diagnostics/logs, /v1/diagnostics/dialogs
 
-## Безопасность и память
-- Привязка по умолчанию только к 127.0.0.1 + опциональный Bearer API Key.
-- Сериализация запросов через Mutex, переиспользование KV-кэша Conversation при совпадении префикса истории, реакция на onTrimMemory()."""
+## Ключевые возможности v1.0.7
+- Локальная база SQLite RAG (векторизация через EmbeddingGemma + лексический fallback) для длинных транскриптов и статей.
+- Память уроков опыта (векторный авто-подбор 1–2 правил под запрос) и модульные навыки (Skills по требованию).
+- Экспорт заметок и транскриптов в общую папку Android Download/EdgeBridgeAI/ через MediaStore."""

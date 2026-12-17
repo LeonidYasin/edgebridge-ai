@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import com.edgebridge.ai.data.DownloadsExporter
+import com.edgebridge.ai.data.KnowledgeRagStore
 import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -20,6 +22,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
@@ -37,12 +40,17 @@ class PlaygroundToolExecutor(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build(),
+    val titaniumMcpClient: TitaniumMcpClient = TitaniumMcpClient(),
+    private val knowledgeStore: KnowledgeRagStore? = null,
+    private val downloadsExporter: DownloadsExporter? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun buildOpenAiToolSchemas(
         enableDeviceTools: Boolean,
         enableWebTools: Boolean,
+        enableTitaniumTools: Boolean = false,
+        enableKnowledgeTools: Boolean = false,
     ): JsonArray = buildJsonArray {
         if (enableDeviceTools) {
             add(
@@ -89,16 +97,104 @@ class PlaygroundToolExecutor(
                 )
             )
         }
+        if (enableTitaniumTools) {
+            for (schema in titaniumMcpClient.resolveToolSchemas()) {
+                add(schema)
+            }
+        }
+        if (enableKnowledgeTools) {
+            add(
+                functionTool(
+                    name = "rag_search",
+                    description = "Search indexed long documents, transcripts, and notes in local SQLite RAG using EmbeddingGemma vector similarity.",
+                    properties = buildJsonObject {
+                        put("query", buildJsonObject {
+                            put("type", JsonPrimitive("string"))
+                            put("description", JsonPrimitive("Semantic search query"))
+                        })
+                        put("top_k", buildJsonObject {
+                            put("type", JsonPrimitive("integer"))
+                            put("description", JsonPrimitive("Number of top chunks (1..8, default 4)"))
+                        })
+                    },
+                    required = listOf("query"),
+                )
+            )
+            add(
+                functionTool(
+                    name = "rag_save_lesson",
+                    description = "Save a concise reusable rule or learned experience from user feedback or successful workflow into SQLite memory.",
+                    properties = buildJsonObject {
+                        put("trigger", buildJsonObject {
+                            put("type", JsonPrimitive("string"))
+                            put("description", JsonPrimitive("Situation keywords when to apply this rule"))
+                        })
+                        put("rule", buildJsonObject {
+                            put("type", JsonPrimitive("string"))
+                            put("description", JsonPrimitive("Concise actionable rule (1-2 sentences)"))
+                        })
+                    },
+                    required = listOf("trigger", "rule"),
+                )
+            )
+            add(
+                functionTool(
+                    name = "skill_load",
+                    description = "Load full step-by-step instructions for a named EdgeBridge skill on demand.",
+                    properties = buildJsonObject {
+                        put("name", buildJsonObject {
+                            put("type", JsonPrimitive("string"))
+                            put("description", JsonPrimitive("Skill name from available skills list"))
+                        })
+                    },
+                    required = listOf("name"),
+                )
+            )
+            add(
+                functionTool(
+                    name = "save_to_downloads",
+                    description = "Save markdown, text, or JSON notes/reports to Android shared Download/EdgeBridgeAI folder.",
+                    properties = buildJsonObject {
+                        put("file_name", buildJsonObject {
+                            put("type", JsonPrimitive("string"))
+                            put("description", JsonPrimitive("Output filename like report.md or notes.txt"))
+                        })
+                        put("content", buildJsonObject {
+                            put("type", JsonPrimitive("string"))
+                            put("description", JsonPrimitive("Full file text content"))
+                        })
+                    },
+                    required = listOf("file_name", "content"),
+                )
+            )
+        }
     }
 
-    suspend fun execute(name: String, argumentsJson: String): String = withContext(Dispatchers.IO) {
+    suspend fun execute(
+        name: String,
+        argumentsJson: String,
+        titaniumBridgeUrl: String = "http://127.0.0.1:8775",
+        titaniumBridgeToken: String = "",
+    ): String = withContext(Dispatchers.IO) {
         val args = runCatching { json.parseToJsonElement(argumentsJson).jsonObject }.getOrNull()
         runCatching {
-            when (name) {
-                "get_device_status" -> executeDeviceStatus()
-                "fetch_webpage" -> {
+            when {
+                name == "get_device_status" -> executeDeviceStatus()
+                name == "fetch_webpage" -> {
                     val url = args?.get("url")?.jsonPrimitive?.contentOrNull.orEmpty()
                     fetchWebpage(url)
+                }
+                name == "rag_search" -> executeRagSearch(args)
+                name == "rag_save_lesson" -> executeSaveLesson(args)
+                name == "skill_load" -> executeLoadSkill(args)
+                name == "save_to_downloads" -> executeSaveDownloads(args)
+                name.startsWith("titanium_") || name in titaniumMcpClient.knownToolNames() -> {
+                    titaniumMcpClient.callTool(
+                        baseUrl = titaniumBridgeUrl,
+                        bearerToken = titaniumBridgeToken,
+                        toolName = name,
+                        arguments = args ?: buildJsonObject { },
+                    )
                 }
                 else -> buildJsonObject {
                     put("error", JsonPrimitive("Unknown tool: $name"))
@@ -295,6 +391,81 @@ class PlaygroundToolExecutor(
             put("is_charging", JsonPrimitive(isCharging))
             put("available_ram_mb", JsonPrimitive(memInfo.availMem / mb))
             put("total_ram_mb", JsonPrimitive(memInfo.totalMem / mb))
+        }.toString()
+    }
+
+    private suspend fun executeRagSearch(args: JsonObject?): String {
+        val ks = knowledgeStore
+            ?: return buildJsonObject { put("error", JsonPrimitive("KnowledgeStore unavailable")) }.toString()
+        val query = args?.get("query")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val topK = args?.get("top_k")?.jsonPrimitive?.intOrNull ?: 4
+        val res = ks.searchChunks(query = query, topK = topK)
+        return buildJsonObject {
+            put("query", JsonPrimitive(res.query))
+            put("search_mode", JsonPrimitive(res.searchMode))
+            res.embeddingModelId?.let { put("embedding_model", JsonPrimitive(it)) }
+            put("hits_count", JsonPrimitive(res.hits.size))
+            put(
+                "hits",
+                buildJsonArray {
+                    for (hit in res.hits) {
+                        add(
+                            buildJsonObject {
+                                put("doc_title", JsonPrimitive(hit.docTitle))
+                                if (hit.sourceUrl.isNotBlank()) put("source_url", JsonPrimitive(hit.sourceUrl))
+                                put("score", JsonPrimitive((kotlin.math.round(hit.score * 1000.0) / 1000.0)))
+                                put("content", JsonPrimitive(hit.content))
+                            }
+                        )
+                    }
+                }
+            )
+        }.toString()
+    }
+
+    private suspend fun executeSaveLesson(args: JsonObject?): String {
+        val ks = knowledgeStore
+            ?: return buildJsonObject { put("error", JsonPrimitive("KnowledgeStore unavailable")) }.toString()
+        val trigger = args?.get("trigger")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val rule = args?.get("rule")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val saved = ks.saveLesson(triggerText = trigger, ruleText = rule, source = "assistant")
+        return buildJsonObject {
+            put("ok", JsonPrimitive(true))
+            put("id", JsonPrimitive(saved.id))
+            put("trigger", JsonPrimitive(saved.triggerText))
+            put("rule", JsonPrimitive(saved.ruleText))
+            put("vectorized", JsonPrimitive(saved.hasEmbedding))
+        }.toString()
+    }
+
+    private fun executeLoadSkill(args: JsonObject?): String {
+        val ks = knowledgeStore
+            ?: return buildJsonObject { put("error", JsonPrimitive("KnowledgeStore unavailable")) }.toString()
+        val name = args?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val skill = ks.getSkill(name)
+            ?: return buildJsonObject {
+                put("error", JsonPrimitive("Skill '$name' not found"))
+                put("available_skills", JsonPrimitive(ks.skills.value.joinToString { it.name }))
+            }.toString()
+        return buildJsonObject {
+            put("name", JsonPrimitive(skill.name))
+            put("summary", JsonPrimitive(skill.summary))
+            put("instructions", JsonPrimitive(skill.instructions))
+        }.toString()
+    }
+
+    private suspend fun executeSaveDownloads(args: JsonObject?): String {
+        val exporter = downloadsExporter
+            ?: return buildJsonObject { put("error", JsonPrimitive("DownloadsExporter unavailable")) }.toString()
+        val fileName = args?.get("file_name")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val content = args?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val res = exporter.saveTextToDownloads(fileName, content)
+        return buildJsonObject {
+            put("ok", JsonPrimitive(res.ok))
+            put("file_name", JsonPrimitive(res.fileName))
+            put("relative_path", JsonPrimitive(res.relativePath))
+            put("bytes_written", JsonPrimitive(res.bytesWritten))
+            res.error?.let { put("error", JsonPrimitive(it)) }
         }.toString()
     }
 

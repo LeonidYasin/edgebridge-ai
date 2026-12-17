@@ -5,6 +5,10 @@ import com.edgebridge.ai.core.BackendCoordinator
 import com.edgebridge.ai.core.ChatRequestNormalizer
 import com.edgebridge.ai.core.InferenceStreamEvent
 import com.edgebridge.ai.core.RegisteredModel
+import com.edgebridge.ai.data.DialogToolTrace
+import com.edgebridge.ai.data.DialogTraceEntry
+import com.edgebridge.ai.data.DownloadsExporter
+import com.edgebridge.ai.data.KnowledgeRagStore
 import com.edgebridge.ai.data.ServerConfig
 import com.edgebridge.ai.data.ServerLogStore
 import com.edgebridge.ai.openai.ChatChoice
@@ -48,10 +52,12 @@ import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondTextWriter
+import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import java.util.UUID
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -67,6 +73,56 @@ class OpenAiServerDependencies(
     val logStore: ServerLogStore,
     val memoryProvider: () -> MemorySnapshotMb,
     val startedAtMs: Long = System.currentTimeMillis(),
+    val knowledgeStore: KnowledgeRagStore? = null,
+    val downloadsExporter: DownloadsExporter? = null,
+)
+
+@Serializable
+data class KnowledgeIngestRequest(
+    val title: String,
+    val sourceUrl: String = "",
+    val docType: String = "note",
+    val content: String,
+)
+
+@Serializable
+data class KnowledgeSearchRequest(
+    val query: String,
+    val topK: Int = 5,
+    val docId: Long? = null,
+)
+
+@Serializable
+data class KnowledgeLessonRequest(
+    val triggerText: String = "",
+    val ruleText: String,
+    val source: String = "agent",
+)
+
+@Serializable
+data class KnowledgeMatchLessonsRequest(
+    val query: String,
+    val limit: Int = 2,
+)
+
+@Serializable
+data class KnowledgeSkillRequest(
+    val name: String,
+    val summary: String,
+    val instructions: String,
+)
+
+@Serializable
+data class KnowledgeSkillSummaryDto(
+    val name: String,
+    val summary: String,
+    val isBuiltIn: Boolean,
+)
+
+@Serializable
+data class SaveFileRequest(
+    val fileName: String,
+    val content: String,
 )
 
 val OpenAiJson = Json {
@@ -115,6 +171,9 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                     loadedModelId = runtime.loadedModelId,
                     activeEngine = runtime.activeEngine?.id,
                     activeAccelerator = runtime.activeAccelerator,
+                    loadedEmbeddingModelId = runtime.loadedEmbeddingModelId,
+                    embeddingEngine = runtime.embeddingEngineType?.id,
+                    embeddingAccelerator = runtime.embeddingAccelerator,
                     availableEngines = availability,
                     uptimeSeconds = uptime,
                     availableMemoryMb = mem.availableMb,
@@ -123,11 +182,23 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
             )
         }
 
+        get("/v1/diagnostics/logs") {
+            if (!call.verifyAuth(deps.configProvider())) return@get
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 200) ?: 50
+            call.respond(deps.logStore.logs.value.take(limit))
+        }
+
+        get("/v1/diagnostics/dialogs") {
+            if (!call.verifyAuth(deps.configProvider())) return@get
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 30) ?: 15
+            call.respond(deps.logStore.dialogs.value.take(limit))
+        }
+
         get("/v1/models") {
             if (!call.verifyAuth(deps.configProvider())) return@get
             val runtime = deps.coordinator.state.value
             val models = deps.modelsProvider().map { model ->
-                toOpenAiModelObject(model, runtime.loadedModelId == model.id, runtime.activeAccelerator)
+                toOpenAiModelObject(model, runtime.isModelLoaded(model.id), runtime.acceleratorFor(model.id))
             }
             call.respond(OpenAiModelsListResponse(data = models))
         }
@@ -147,7 +218,7 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
             }
             val runtime = deps.coordinator.state.value
             call.respond(
-                toOpenAiModelObject(model, runtime.loadedModelId == model.id, runtime.activeAccelerator)
+                toOpenAiModelObject(model, runtime.isModelLoaded(model.id), runtime.acceleratorFor(model.id))
             )
         }
 
@@ -193,6 +264,13 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
             val completionId = "chatcmpl-${UUID.randomUUID().toString().replace("-", "").take(20)}"
             val createdSec = System.currentTimeMillis() / 1000L
 
+            val lastUserPrompt = request.messages.lastOrNull { it.role.equals("user", ignoreCase = true) }
+                ?.let { OpenAiContentParser.extractPlainText(it.content).take(600) }
+                .orEmpty()
+            val lastToolSnippet = request.messages.lastOrNull { it.role.equals("tool", ignoreCase = true) }
+                ?.let { OpenAiContentParser.extractPlainText(it.content).take(400) }
+                .orEmpty()
+
             if (request.stream) {
                 call.response.header(HttpHeaders.CacheControl, "no-cache")
                 call.response.header(HttpHeaders.Connection, "keep-alive")
@@ -200,6 +278,11 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                 var completionTokens = 0
                 var tps = 0.0
                 var streamError: String? = null
+                val traceTextBuf = StringBuilder()
+                val traceReasonBuf = StringBuilder()
+                val traceToolCalls = mutableListOf<OpenAiToolCall>()
+                var traceCompacted = false
+                var finalFinishReason = "stop"
 
                 call.respondTextWriter(contentType = ContentType.Text.EventStream) {
                     val roleChunk = ChatCompletionChunk(
@@ -211,10 +294,11 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                     write("data: ${OpenAiJson.encodeToString(roleChunk)}\n\n")
                     flush()
 
-                    var finalFinishReason = "stop"
                     deps.coordinator.streamChatCompletion(model, normalized).collect { event ->
                         when (event) {
                             is InferenceStreamEvent.Delta -> {
+                                event.text?.let { if (traceTextBuf.length < 1200) traceTextBuf.append(it) }
+                                event.reasoning?.let { if (traceReasonBuf.length < 600) traceReasonBuf.append(it) }
                                 if (!event.text.isNullOrEmpty() || !event.reasoning.isNullOrEmpty()) {
                                     val chunk = ChatCompletionChunk(
                                         id = completionId,
@@ -234,6 +318,7 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                                 }
                             }
                             is InferenceStreamEvent.ToolCalls -> {
+                                traceToolCalls.addAll(event.calls)
                                 val deltas = event.calls.mapIndexed { idx, tc ->
                                     OpenAiToolCallDelta(
                                         index = tc.index ?: idx,
@@ -255,6 +340,9 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                                 )
                                 write("data: ${OpenAiJson.encodeToString(chunk)}\n\n")
                                 flush()
+                            }
+                            is InferenceStreamEvent.ContextCompacted -> {
+                                traceCompacted = true
                             }
                             is InferenceStreamEvent.Completed -> {
                                 finalFinishReason = event.finishReason
@@ -299,18 +387,44 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                     flush()
                 }
 
+                val durMs = System.currentTimeMillis() - startedMs
+                val stCode = if (streamError == null) 200 else 500
                 deps.logStore.record(
                     method = "POST",
                     path = "/v1/chat/completions",
                     modelId = model.id,
-                    statusCode = if (streamError == null) 200 else 500,
-                    durationMs = System.currentTimeMillis() - startedMs,
+                    statusCode = stCode,
+                    durationMs = durMs,
                     promptTokens = promptTokens,
                     completionTokens = completionTokens,
                     tokensPerSecond = tps,
                     stream = true,
                     errorMessage = streamError,
                 )
+                deps.logStore.recordDialog { id, ts ->
+                    DialogTraceEntry(
+                        id = id,
+                        timestampMs = ts,
+                        modelId = model.id,
+                        stream = true,
+                        statusCode = stCode,
+                        durationMs = durMs,
+                        promptTokens = promptTokens,
+                        completionTokens = completionTokens,
+                        tokensPerSecond = tps,
+                        messageCount = request.messages.size,
+                        toolsCount = normalized.tools.size,
+                        enableThinking = normalized.enableThinking,
+                        wasCompacted = traceCompacted,
+                        finishReason = finalFinishReason,
+                        lastUserPrompt = lastUserPrompt,
+                        lastToolOutputSnippet = lastToolSnippet,
+                        reasoningSnippet = traceReasonBuf.toString().take(400),
+                        assistantReply = traceTextBuf.toString().take(1000),
+                        toolCalls = traceToolCalls.map { DialogToolTrace(it.function.name, it.function.arguments.take(300)) },
+                        errorMessage = streamError,
+                    )
+                }
             } else {
                 val textBuf = StringBuilder()
                 val reasoningBuf = StringBuilder()
@@ -319,6 +433,7 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                 var promptTokens = 0
                 var completionTokens = 0
                 var tps = 0.0
+                var traceCompacted = false
                 var errorEvent: InferenceStreamEvent.Error? = null
 
                 deps.coordinator.streamChatCompletion(model, normalized).collect { event ->
@@ -328,6 +443,7 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                             event.reasoning?.let { reasoningBuf.append(it) }
                         }
                         is InferenceStreamEvent.ToolCalls -> toolCalls.addAll(event.calls)
+                        is InferenceStreamEvent.ContextCompacted -> traceCompacted = true
                         is InferenceStreamEvent.Completed -> {
                             finishReason = event.finishReason
                             promptTokens = event.promptTokens
@@ -341,14 +457,32 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                 val err = errorEvent
                 if (err != null) {
                     val status = HttpStatusCode.fromValue(err.statusCode)
+                    val durMs = System.currentTimeMillis() - startedMs
                     deps.logStore.record(
                         method = "POST",
                         path = "/v1/chat/completions",
                         modelId = model.id,
                         statusCode = err.statusCode,
-                        durationMs = System.currentTimeMillis() - startedMs,
+                        durationMs = durMs,
                         errorMessage = err.message,
                     )
+                    deps.logStore.recordDialog { id, ts ->
+                        DialogTraceEntry(
+                            id = id,
+                            timestampMs = ts,
+                            modelId = model.id,
+                            stream = false,
+                            statusCode = err.statusCode,
+                            durationMs = durMs,
+                            messageCount = request.messages.size,
+                            toolsCount = normalized.tools.size,
+                            enableThinking = normalized.enableThinking,
+                            wasCompacted = traceCompacted,
+                            lastUserPrompt = lastUserPrompt,
+                            lastToolOutputSnippet = lastToolSnippet,
+                            errorMessage = err.message,
+                        )
+                    }
                     call.respondOpenAiError(status, err.message, code = err.code)
                     return@post
                 }
@@ -373,17 +507,41 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                         totalTokens = promptTokens + completionTokens,
                     ),
                 )
+                val durMs = System.currentTimeMillis() - startedMs
                 deps.logStore.record(
                     method = "POST",
                     path = "/v1/chat/completions",
                     modelId = model.id,
                     statusCode = 200,
-                    durationMs = System.currentTimeMillis() - startedMs,
+                    durationMs = durMs,
                     promptTokens = promptTokens,
                     completionTokens = completionTokens,
                     tokensPerSecond = tps,
                     stream = false,
                 )
+                deps.logStore.recordDialog { id, ts ->
+                    DialogTraceEntry(
+                        id = id,
+                        timestampMs = ts,
+                        modelId = model.id,
+                        stream = false,
+                        statusCode = 200,
+                        durationMs = durMs,
+                        promptTokens = promptTokens,
+                        completionTokens = completionTokens,
+                        tokensPerSecond = tps,
+                        messageCount = request.messages.size,
+                        toolsCount = normalized.tools.size,
+                        enableThinking = normalized.enableThinking,
+                        wasCompacted = traceCompacted,
+                        finishReason = finishReason,
+                        lastUserPrompt = lastUserPrompt,
+                        lastToolOutputSnippet = lastToolSnippet,
+                        reasoningSnippet = reasoningBuf.toString().take(400),
+                        assistantReply = textBuf.toString().take(1000),
+                        toolCalls = toolCalls.map { DialogToolTrace(it.function.name, it.function.arguments.take(300)) },
+                    )
+                }
                 call.respond(response)
             }
         }
@@ -439,7 +597,8 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                         tps = event.tokensPerSecond
                     }
                     is InferenceStreamEvent.Error -> errEvent = event
-                    is InferenceStreamEvent.ToolCalls -> Unit
+                    is InferenceStreamEvent.ToolCalls,
+                    is InferenceStreamEvent.ContextCompacted -> Unit
                 }
             }
 
@@ -526,6 +685,213 @@ fun Application.configureOpenAiModule(deps: OpenAiServerDependencies) {
                     usage = EmbeddingUsage(result.promptTokens, result.promptTokens),
                 )
             )
+        }
+
+        // --- Knowledge RAG, Experience Lessons, Skills & Downloads APIs ---
+
+        get("/v1/knowledge/stats") {
+            if (!call.verifyAuth(deps.configProvider())) return@get
+            val ks = deps.knowledgeStore
+            if (ks == null) {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@get
+            }
+            call.respond(ks.stats.value)
+        }
+
+        get("/v1/knowledge/documents") {
+            if (!call.verifyAuth(deps.configProvider())) return@get
+            val ks = deps.knowledgeStore
+            if (ks == null) {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@get
+            }
+            call.respond(ks.documents.value)
+        }
+
+        delete("/v1/knowledge/documents/{id}") {
+            if (!call.verifyAuth(deps.configProvider())) return@delete
+            val ks = deps.knowledgeStore ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@delete
+            }
+            val id = call.parameters["id"]?.toLongOrNull() ?: run {
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "Invalid document id")
+                return@delete
+            }
+            val ok = ks.deleteDocument(id)
+            call.respond(mapOf("deleted" to ok, "id" to id))
+        }
+
+        post("/v1/knowledge/ingest") {
+            val startedMs = System.currentTimeMillis()
+            if (!call.verifyAuth(deps.configProvider())) return@post
+            val ks = deps.knowledgeStore ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@post
+            }
+            val req = runCatching {
+                OpenAiJson.decodeFromString<KnowledgeIngestRequest>(call.receiveText())
+            }.getOrElse { err ->
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "Invalid JSON: ${err.message}")
+                return@post
+            }
+            if (req.content.isBlank()) {
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "content must not be blank", param = "content")
+                return@post
+            }
+            val res = ks.ingestDocument(req.title, req.sourceUrl, req.docType, req.content)
+            deps.logStore.record(
+                method = "POST",
+                path = "/v1/knowledge/ingest",
+                modelId = res.embeddingModelId,
+                statusCode = 200,
+                durationMs = System.currentTimeMillis() - startedMs,
+                promptTokens = res.chunksCreated,
+            )
+            call.respond(res)
+        }
+
+        post("/v1/knowledge/search") {
+            if (!call.verifyAuth(deps.configProvider())) return@post
+            val ks = deps.knowledgeStore ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@post
+            }
+            val req = runCatching {
+                OpenAiJson.decodeFromString<KnowledgeSearchRequest>(call.receiveText())
+            }.getOrElse { err ->
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "Invalid JSON: ${err.message}")
+                return@post
+            }
+            call.respond(ks.searchChunks(req.query, req.topK, req.docId))
+        }
+
+        get("/v1/knowledge/lessons") {
+            if (!call.verifyAuth(deps.configProvider())) return@get
+            val ks = deps.knowledgeStore ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@get
+            }
+            call.respond(ks.lessons.value)
+        }
+
+        post("/v1/knowledge/lessons") {
+            if (!call.verifyAuth(deps.configProvider())) return@post
+            val ks = deps.knowledgeStore ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@post
+            }
+            val req = runCatching {
+                OpenAiJson.decodeFromString<KnowledgeLessonRequest>(call.receiveText())
+            }.getOrElse { err ->
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "Invalid JSON: ${err.message}")
+                return@post
+            }
+            if (req.ruleText.isBlank()) {
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "ruleText must not be blank", param = "ruleText")
+                return@post
+            }
+            call.respond(ks.saveLesson(req.triggerText, req.ruleText, req.source))
+        }
+
+        post("/v1/knowledge/match_lessons") {
+            if (!call.verifyAuth(deps.configProvider())) return@post
+            val ks = deps.knowledgeStore ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@post
+            }
+            val req = runCatching {
+                OpenAiJson.decodeFromString<KnowledgeMatchLessonsRequest>(call.receiveText())
+            }.getOrElse { err ->
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "Invalid JSON: ${err.message}")
+                return@post
+            }
+            call.respond(ks.matchLessons(req.query, req.limit))
+        }
+
+        delete("/v1/knowledge/lessons/{id}") {
+            if (!call.verifyAuth(deps.configProvider())) return@delete
+            val ks = deps.knowledgeStore ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@delete
+            }
+            val id = call.parameters["id"]?.toLongOrNull() ?: run {
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "Invalid lesson id")
+                return@delete
+            }
+            call.respond(mapOf("deleted" to ks.deleteLesson(id), "id" to id))
+        }
+
+        get("/v1/knowledge/skills") {
+            if (!call.verifyAuth(deps.configProvider())) return@get
+            val ks = deps.knowledgeStore ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@get
+            }
+            val name = call.request.queryParameters["name"]?.trim()
+            if (!name.isNullOrEmpty()) {
+                val skill = ks.getSkill(name)
+                if (skill == null) {
+                    call.respondOpenAiError(HttpStatusCode.NotFound, "Skill '$name' not found")
+                    return@get
+                }
+                call.respond(skill)
+                return@get
+            }
+            val full = call.request.queryParameters["full"] == "true"
+            if (full) {
+                call.respond(ks.skills.value)
+            } else {
+                call.respond(ks.skills.value.map { KnowledgeSkillSummaryDto(it.name, it.summary, it.isBuiltIn) })
+            }
+        }
+
+        post("/v1/knowledge/skills") {
+            if (!call.verifyAuth(deps.configProvider())) return@post
+            val ks = deps.knowledgeStore ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "KnowledgeStore is not configured.")
+                return@post
+            }
+            val req = runCatching {
+                OpenAiJson.decodeFromString<KnowledgeSkillRequest>(call.receiveText())
+            }.getOrElse { err ->
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "Invalid JSON: ${err.message}")
+                return@post
+            }
+            if (req.name.isBlank() || req.instructions.isBlank()) {
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "name and instructions are required")
+                return@post
+            }
+            call.respond(ks.saveSkill(req.name, req.summary, req.instructions))
+        }
+
+        post("/v1/files/save") {
+            if (!call.verifyAuth(deps.configProvider())) return@post
+            val exporter = deps.downloadsExporter ?: run {
+                call.respondOpenAiError(HttpStatusCode.ServiceUnavailable, "DownloadsExporter is not configured.")
+                return@post
+            }
+            val req = runCatching {
+                OpenAiJson.decodeFromString<SaveFileRequest>(call.receiveText())
+            }.getOrElse { err ->
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "Invalid JSON: ${err.message}")
+                return@post
+            }
+            if (req.content.isBlank()) {
+                call.respondOpenAiError(HttpStatusCode.BadRequest, "content must not be blank", param = "content")
+                return@post
+            }
+            val res = exporter.saveTextToDownloads(req.fileName, req.content)
+            deps.logStore.record(
+                method = "POST",
+                path = "/v1/files/save",
+                modelId = res.fileName,
+                statusCode = if (res.ok) 200 else 500,
+                durationMs = 0,
+                errorMessage = res.error,
+            )
+            call.respond(if (res.ok) HttpStatusCode.OK else HttpStatusCode.InternalServerError, res)
         }
     }
 }

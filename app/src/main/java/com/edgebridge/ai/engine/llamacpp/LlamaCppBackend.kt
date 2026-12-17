@@ -112,9 +112,37 @@ class LlamaCppBackend : InferenceBackend {
 
     override fun loadedModelId(): String? = loadedModel?.id
 
+    override fun loadedLlmModelId(): String? =
+        loadedModel?.takeUnless { it.capabilities.isEmbeddingModel }?.id
+
+    override fun loadedEmbeddingModelId(): String? =
+        loadedModel?.takeIf { it.capabilities.isEmbeddingModel }?.id
+
     override fun activeAcceleratorName(): String? {
         val model = loadedModel ?: return null
         return if (model.runtimeSettings.gpuLayersForLlama > 0) "GPU+CPU" else "CPU"
+    }
+
+    override fun llmAcceleratorName(): String? =
+        if (loadedLlmModelId() != null) activeAcceleratorName() else null
+
+    override fun embeddingAcceleratorName(): String? =
+        if (loadedEmbeddingModelId() != null) activeAcceleratorName() else null
+
+    override suspend fun unloadLlm() {
+        lock.withLock {
+            if (loadedModel?.capabilities?.isEmbeddingModel != true) {
+                unloadLocked()
+            }
+        }
+    }
+
+    override suspend fun unloadEmbedding() {
+        lock.withLock {
+            if (loadedModel?.capabilities?.isEmbeddingModel == true) {
+                unloadLocked()
+            }
+        }
     }
 
     override fun streamChatCompletion(

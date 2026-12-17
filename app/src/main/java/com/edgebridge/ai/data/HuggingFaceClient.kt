@@ -28,9 +28,22 @@ data class HfSiblingFile(
 
     fun isSupportedModelFile(): Boolean {
         val lower = rfilename.lowercase()
-        return lower.endsWith(".litertlm") || lower.endsWith(".task") || lower.endsWith(".gguf")
+        return lower.endsWith(".litertlm") ||
+            lower.endsWith(".task") ||
+            lower.endsWith(".tflite") ||
+            lower.endsWith(".gguf")
+    }
+
+    fun isTokenizerFile(): Boolean {
+        val lower = rfilename.lowercase().substringAfterLast('/')
+        return lower == "sentencepiece.model" || lower == "tokenizer.model" || lower.endsWith(".spiece.model")
     }
 }
+
+data class HfRepoFilesResult(
+    val modelFiles: List<HfSiblingFile>,
+    val companionTokenizer: HfSiblingFile? = null,
+)
 
 @Serializable
 private data class HfModelDetailResponse(
@@ -87,10 +100,12 @@ class HuggingFaceClient(
     suspend fun listRepoModelFiles(
         repoId: String,
         token: String = "",
-    ): List<HfSiblingFile> = withContext(Dispatchers.IO) {
+    ): HfRepoFilesResult = withContext(Dispatchers.IO) {
         val cleanRepo = repoId.trim().trim('/')
         val body = executeGet("https://huggingface.co/api/models/$cleanRepo?blobs=true", token)
         val detail = json.decodeFromString<HfModelDetailResponse>(body)
-        detail.siblings.filter { it.isSupportedModelFile() }
+        val modelFiles = detail.siblings.filter { it.isSupportedModelFile() }
+        val tokenizer = detail.siblings.firstOrNull { it.isTokenizerFile() }
+        HfRepoFilesResult(modelFiles = modelFiles, companionTokenizer = tokenizer)
     }
 }

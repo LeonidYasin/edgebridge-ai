@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "EdgeBridge AI — Мини-чат и Браузерный Агент",
+  "short_name": "EdgeBridge AI",
+  "version": "1.7.0",
+  "description": "Локальный ИИ-чат и агент поверх любой страницы в Titanium Browser напрямую через EdgeBridge AI (127.0.0.1:8080/v1) с SQLite RAG, памятью опыта, навыками и экспортом в Загрузки.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "EdgeBridge AI",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "scripting",
+    "storage",
+    "downloads"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://*/*"],
+      "exclude_matches": [
+        "http://127.0.0.1:8080/*",
+        "http://127.0.0.1:45157/*",
+        "http://127.0.0.1:45158/*"
+      ],
+      "js": ["overlay.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

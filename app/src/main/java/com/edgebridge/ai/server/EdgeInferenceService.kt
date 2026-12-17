@@ -98,6 +98,8 @@ class EdgeInferenceService : Service() {
             configProvider = { container.serverConfigStore.config.value },
             logStore = container.serverLogStore,
             memoryProvider = { readDeviceMemorySnapshot(this) },
+            knowledgeStore = container.knowledgeStore,
+            downloadsExporter = container.downloadsExporter,
         )
 
         serviceScope.launch {

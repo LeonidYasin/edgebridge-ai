@@ -10,8 +10,16 @@ import com.edgebridge.ai.core.ModelCapabilities
 import com.edgebridge.ai.core.ModelFormat
 import com.edgebridge.ai.core.NormalizedChatRequest
 import com.edgebridge.ai.core.RegisteredModel
+import com.edgebridge.ai.data.DialogTraceEntry
+import com.edgebridge.ai.data.InMemoryKnowledgeStorage
+import com.edgebridge.ai.data.KnowledgeIngestResult
+import com.edgebridge.ai.data.KnowledgeLesson
+import com.edgebridge.ai.data.KnowledgeRagStore
+import com.edgebridge.ai.data.KnowledgeSearchResponse
+import com.edgebridge.ai.data.KnowledgeSkill
 import com.edgebridge.ai.data.ServerConfig
 import com.edgebridge.ai.data.ServerLogStore
+import com.edgebridge.ai.data.ServerRequestLog
 import com.edgebridge.ai.openai.ChatCompletionResponse
 import com.edgebridge.ai.openai.EmbeddingsResponse
 import com.edgebridge.ai.openai.HealthResponse
@@ -139,6 +147,11 @@ class OpenAiHttpServerTest {
             },
             logStore = ServerLogStore(),
             memoryProvider = { MemorySnapshotMb(availableMb = 4096, totalMb = 8192) },
+            knowledgeStore = KnowledgeRagStore(
+                storage = InMemoryKnowledgeStorage(),
+                coordinator = coordinator,
+                modelsProvider = { sampleModels },
+            ),
         )
     }
 
@@ -234,5 +247,64 @@ class OpenAiHttpServerTest {
         val parsed = OpenAiJson.decodeFromString<EmbeddingsResponse>(resp.bodyAsText())
         assertEquals(2, parsed.data.size)
         assertEquals(3, parsed.data[0].embedding.size)
+    }
+
+    @Test
+    fun `diagnostics endpoints expose request logs and dialog traces`() = testApplication {
+        val deps = sampleDeps()
+        application { configureOpenAiModule(deps) }
+
+        val chatResp = client.post("/v1/chat/completions") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"model":"gemma-4-e2b","messages":[{"role":"user","content":"Диагностика чата"}]}""")
+        }
+        assertEquals(HttpStatusCode.OK, chatResp.status)
+
+        val logsResp = client.get("/v1/diagnostics/logs?limit=10")
+        assertEquals(HttpStatusCode.OK, logsResp.status)
+        val logs = OpenAiJson.decodeFromString<List<ServerRequestLog>>(logsResp.bodyAsText())
+        assertTrue(logs.any { it.path == "/v1/chat/completions" && it.statusCode == 200 })
+
+        val dialogsResp = client.get("/v1/diagnostics/dialogs?limit=10")
+        assertEquals(HttpStatusCode.OK, dialogsResp.status)
+        val dialogs = OpenAiJson.decodeFromString<List<DialogTraceEntry>>(dialogsResp.bodyAsText())
+        assertEquals(1, dialogs.size)
+        assertEquals("Диагностика чата", dialogs[0].lastUserPrompt)
+        assertEquals("Hello world!", dialogs[0].assistantReply)
+    }
+
+    @Test
+    fun `knowledge rag, lessons, and skills HTTP endpoints roundtrip cleanly`() = testApplication {
+        val deps = sampleDeps()
+        application { configureOpenAiModule(deps) }
+
+        val ingestResp = client.post("/v1/knowledge/ingest") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"title":"Метапознание","sourceUrl":"https://youtube.com/watch?v=abc","docType":"youtube_transcript","content":"Текст про метапознание и векторный поиск."}""")
+        }
+        assertEquals(HttpStatusCode.OK, ingestResp.status)
+        val ingested = OpenAiJson.decodeFromString<KnowledgeIngestResult>(ingestResp.bodyAsText())
+        assertEquals(1, ingested.chunksCreated)
+
+        val searchResp = client.post("/v1/knowledge/search") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"query":"метапознание","topK":3}""")
+        }
+        assertEquals(HttpStatusCode.OK, searchResp.status)
+        val search = OpenAiJson.decodeFromString<KnowledgeSearchResponse>(searchResp.bodyAsText())
+        assertTrue(search.hits.isNotEmpty())
+
+        val lessonResp = client.post("/v1/knowledge/lessons") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"triggerText":"youtube видео","ruleText":"Сохраняй транскрипт в Downloads и RAG"}""")
+        }
+        assertEquals(HttpStatusCode.OK, lessonResp.status)
+        val lesson = OpenAiJson.decodeFromString<KnowledgeLesson>(lessonResp.bodyAsText())
+        assertTrue(lesson.hasEmbedding)
+
+        val skillResp = client.get("/v1/knowledge/skills?name=youtube_transcript_rag")
+        assertEquals(HttpStatusCode.OK, skillResp.status)
+        val skill = OpenAiJson.decodeFromString<KnowledgeSkill>(skillResp.bodyAsText())
+        assertEquals("youtube_transcript_rag", skill.name)
     }
 }

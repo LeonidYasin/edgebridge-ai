@@ -19,6 +19,11 @@ data class ServerConfig(
     val apiKey: String = "",
     val defaultModelId: String? = null,
     val huggingFaceToken: String = "",
+    val autoSummarizeContext: Boolean = true,
+    val summarizeThresholdRatio: Double = 0.72,
+    val keepRecentMessagesCount: Int = 6,
+    val titaniumBridgeUrl: String = "http://127.0.0.1:8775",
+    val titaniumBridgeToken: String = "",
 ) {
     fun baseUrl(): String = "http://$bindHost:$port/v1"
 }

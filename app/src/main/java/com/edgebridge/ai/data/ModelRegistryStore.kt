@@ -8,6 +8,7 @@ import com.edgebridge.ai.core.EngineType
 import com.edgebridge.ai.core.ModelFormat
 import com.edgebridge.ai.core.ModelRuntimeSettings
 import com.edgebridge.ai.core.RegisteredModel
+import com.edgebridge.ai.engine.tflite.LiteRtTfliteBackend
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
@@ -57,7 +58,7 @@ class ModelRegistryStore(
         val displayFileName = resolveDisplayName(uri) ?: "model-${System.currentTimeMillis()}.litertlm"
         val format = ModelFormat.fromFileName(displayFileName)
         require(format != ModelFormat.UNKNOWN) {
-            "Unsupported model file extension: $displayFileName. Expected .litertlm, .task, or .gguf"
+            "Unsupported model file extension: $displayFileName. Expected .litertlm, .task, .tflite, or .gguf"
         }
         val safeFileName = displayFileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val destFile = uniqueDestinationFile(safeFileName)
@@ -71,6 +72,28 @@ class ModelRegistryStore(
         registerLocalFile(file = destFile, sourceRepo = null)
     }
 
+    suspend fun attachTokenizerFromUri(modelId: String, uri: Uri): RegisteredModel = withContext(Dispatchers.IO) {
+        val existing = _models.value.firstOrNull { it.id == modelId }
+            ?: error("Model '$modelId' not found")
+        val modelFile = File(existing.filePath)
+        val tokDest = File(modelsDir, "${modelFile.nameWithoutExtension}.sentencepiece.model")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(tokDest).use { output ->
+                input.copyTo(output, bufferSize = 64 * 1024)
+            }
+        } ?: error("Unable to read tokenizer file URI: $uri")
+
+        val caps = coordinator.inspectModel(existing.engineType, existing.filePath)
+        mutex.withLock {
+            val updated = _models.value.map { m ->
+                if (m.id == modelId) m.copy(tokenizerPath = tokDest.absolutePath, capabilities = caps) else m
+            }
+            _models.value = updated
+            persistLocked(updated)
+            updated.first { it.id == modelId }
+        }
+    }
+
     suspend fun registerLocalFile(
         file: File,
         sourceRepo: String?,
@@ -79,8 +102,14 @@ class ModelRegistryStore(
         val format = ModelFormat.fromFileName(file.name)
         val engineType = when (format) {
             ModelFormat.LITERTLM -> EngineType.LITERT_LM
+            ModelFormat.TFLITE -> EngineType.LITERT_TFLITE
             ModelFormat.GGUF -> EngineType.LLAMA_CPP
             ModelFormat.UNKNOWN -> error("Unsupported model format: ${file.name}")
+        }
+        val companionTokenizer = if (format == ModelFormat.TFLITE) {
+            LiteRtTfliteBackend.findCompanionTokenizer(file, null)?.absolutePath
+        } else {
+            null
         }
         val capabilities = coordinator.inspectModel(engineType, file.absolutePath)
         val baseId = file.nameWithoutExtension
@@ -99,6 +128,7 @@ class ModelRegistryStore(
                 engineType = engineType,
                 fileSizeBytes = file.length(),
                 sourceRepo = sourceRepo,
+                tokenizerPath = companionTokenizer,
                 capabilities = capabilities,
             )
             val updated = _models.value.filterNot { it.filePath == file.absolutePath } + model

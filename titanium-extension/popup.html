@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EdgeBridge AI</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="title-wrap">
+        <span class="dot" id="statusDot"></span>
+        <div>
+          <div class="title">EdgeBridge AI</div>
+          <div class="subtitle" id="pageSubtitle">Проверка подключения…</div>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="overlayBtn" class="btn-secondary" type="button" title="Открыть чат прямо поверх страницы">Поверх</button>
+        <button id="saveExportBtn" class="btn-icon" type="button" title="Сохранить страницу/транскрипт в Загрузки и RAG">💾</button>
+        <button id="clearBtn" class="btn-icon" type="button" title="Новый чат">↺</button>
+        <button id="settingsBtn" class="btn-icon" type="button" title="Настройки">⚙</button>
+      </div>
+    </header>
+
+    <div class="toggles-bar">
+      <select id="modelSelect" class="select"></select>
+      <button id="pageChip" class="chip" type="button">Страница</button>
+      <button id="agentChip" class="chip" type="button">Агент</button>
+      <button id="thinkChip" class="chip" type="button">Thinking</button>
+    </div>
+
+    <section id="settingsPanel" class="settings-panel hidden">
+      <label class="field">
+        <span>EdgeBridge API URL</span>
+        <input id="baseUrlInput" type="text" placeholder="http://127.0.0.1:8080/v1" />
+      </label>
+      <label class="field">
+        <span>Bearer API Key (опционально)</span>
+        <input id="apiKeyInput" type="password" placeholder="Пусто, если ключ отключён" />
+      </label>
+      <label class="checkbox-row">
+        <input id="fabCheckbox" type="checkbox" />
+        <span>Показывать кнопку «💬 AI» на страницах</span>
+      </label>
+      <label class="checkbox-row">
+        <input id="fastAgentCheckbox" type="checkbox" />
+        <span>Быстрый агент (ускорение шагов в браузере)</span>
+      </label>
+      <button id="saveCfgBtn" class="btn-primary" type="button">Сохранить и проверить</button>
+    </section>
+
+    <div id="progressBar" class="progress-bar hidden"></div>
+    <main id="messagesList" class="messages"></main>
+    <div id="errorBanner" class="error-banner hidden"></div>
+
+    <footer class="composer">
+      <textarea id="promptInput" rows="1" placeholder="Спроси о странице или дай задачу агенту…"></textarea>
+      <button id="sendBtn" class="btn-send" type="button">➤</button>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -12,12 +12,14 @@ import kotlinx.serialization.json.JsonElement
 @Serializable
 enum class EngineType(val id: String, val displayName: String) {
     LITERT_LM("litert_lm", "LiteRT-LM (Google AI Edge)"),
+    LITERT_TFLITE("litert_tflite", "LiteRT / TFLite (.tflite)"),
     LLAMA_CPP("llama_cpp", "llama.cpp (GGUF)"),
 }
 
 @Serializable
 enum class ModelFormat(val extension: String, val displayName: String) {
     LITERTLM("litertlm", "LiteRT-LM Bundle (.litertlm)"),
+    TFLITE("tflite", "LiteRT / TFLite (.tflite)"),
     GGUF("gguf", "GGUF (.gguf)"),
     UNKNOWN("bin", "Unknown"),
     ;
@@ -27,6 +29,7 @@ enum class ModelFormat(val extension: String, val displayName: String) {
             val lower = name.lowercase()
             return when {
                 lower.endsWith(".litertlm") || lower.endsWith(".task") -> LITERTLM
+                lower.endsWith(".tflite") -> TFLITE
                 lower.endsWith(".gguf") -> GGUF
                 else -> UNKNOWN
             }
@@ -97,6 +100,7 @@ data class RegisteredModel(
     val fileSizeBytes: Long,
     val sourceRepo: String? = null,
     val addedAtMs: Long = System.currentTimeMillis(),
+    val tokenizerPath: String? = null,
     val capabilities: ModelCapabilities = ModelCapabilities(),
     val runtimeSettings: ModelRuntimeSettings = ModelRuntimeSettings(),
 )
@@ -151,6 +155,13 @@ sealed interface InferenceStreamEvent {
         val completionTokens: Int,
         val totalTimeMs: Long,
         val tokensPerSecond: Double,
+    ) : InferenceStreamEvent
+
+    data class ContextCompacted(
+        val originalEstimatedTokens: Int,
+        val compactedEstimatedTokens: Int,
+        val summarizedMessagesCount: Int,
+        val usedCache: Boolean,
     ) : InferenceStreamEvent
 
     data class Error(

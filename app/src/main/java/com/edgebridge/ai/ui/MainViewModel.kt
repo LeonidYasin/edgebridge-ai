@@ -13,8 +13,14 @@ import com.edgebridge.ai.core.RegisteredModel
 import com.edgebridge.ai.data.ActiveDownloadState
 import com.edgebridge.ai.data.HfModelSummary
 import com.edgebridge.ai.data.HfSiblingFile
+import com.edgebridge.ai.data.KnowledgeDocument
+import com.edgebridge.ai.data.KnowledgeLesson
+import com.edgebridge.ai.data.KnowledgeSkill
+import com.edgebridge.ai.data.KnowledgeStats
+import com.edgebridge.ai.data.RecommendedModelSpec
 import com.edgebridge.ai.data.ServerConfig
 import com.edgebridge.ai.data.ServerRequestLog
+import com.edgebridge.ai.engine.litertlm.ContextAutoSummarizer
 import com.edgebridge.ai.openai.ChatCompletionChunk
 import com.edgebridge.ai.openai.OpenAiErrorResponse
 import com.edgebridge.ai.server.EdgeInferenceService
@@ -23,6 +29,9 @@ import com.edgebridge.ai.server.MemorySnapshotMb
 import com.edgebridge.ai.server.OpenAiJson
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -61,10 +70,13 @@ data class PlaygroundChatMessage(
 data class PlaygroundState(
     val selectedModelId: String? = null,
     val prompt: String = "",
-    val systemPrompt: String = "You are a helpful on-device AI assistant. Use tools when live device or internet data is needed.",
+    val systemPrompt: String = "You are a helpful on-device AI assistant. Use tools when live device, internet, or browser data is needed.",
     val enableThinking: Boolean = true,
+    val fastToolCalling: Boolean = true,
     val enableDeviceTools: Boolean = true,
     val enableWebTools: Boolean = true,
+    val enableTitaniumTools: Boolean = false,
+    val enableKnowledgeTools: Boolean = true,
     val enforceJsonOutput: Boolean = false,
     val attachedImageBase64: String? = null,
     val attachedImageMime: String? = null,
@@ -72,6 +84,7 @@ data class PlaygroundState(
     val isRunning: Boolean = false,
     val chatMessages: List<PlaygroundChatMessage> = emptyList(),
     val apiHistory: List<JsonObject> = emptyList(),
+    val estimatedPromptTokens: Int = 0,
     val streamingResponseText: String = "",
     val streamingReasoningText: String = "",
     val streamingToolStatus: String = "",
@@ -86,6 +99,7 @@ data class HfBrowserState(
     val repos: List<HfModelSummary> = emptyList(),
     val selectedRepoId: String? = null,
     val repoFiles: List<HfSiblingFile> = emptyList(),
+    val companionTokenizer: HfSiblingFile? = null,
     val isLoadingFiles: Boolean = false,
     val error: String? = null,
 )
@@ -99,6 +113,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val runtimeState: StateFlow<ActiveRuntimeState> = container.coordinator.state
     val downloads: StateFlow<List<ActiveDownloadState>> = container.downloadManager.downloads
     val logs: StateFlow<List<ServerRequestLog>> = container.serverLogStore.logs
+    val knowledgeStats: StateFlow<KnowledgeStats> = container.knowledgeStore.stats
+    val knowledgeDocuments: StateFlow<List<KnowledgeDocument>> = container.knowledgeStore.documents
+    val knowledgeLessons: StateFlow<List<KnowledgeLesson>> = container.knowledgeStore.lessons
+    val knowledgeSkills: StateFlow<List<KnowledgeSkill>> = container.knowledgeStore.skills
 
     private val _memorySnapshot = MutableStateFlow(
         EdgeInferenceService.readDeviceMemorySnapshot(application)
@@ -117,18 +135,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _hfBrowser = MutableStateFlow(HfBrowserState())
     val hfBrowser: StateFlow<HfBrowserState> = _hfBrowser.asStateFlow()
 
+    private val _titaniumHealth = MutableStateFlow(TitaniumBridgeHealth(reachable = false))
+    val titaniumHealth: StateFlow<TitaniumBridgeHealth> = _titaniumHealth.asStateFlow()
+
     private val playgroundClient = OkHttpClient.Builder()
         .readTimeout(120, TimeUnit.SECONDS)
         .connectTimeout(10, TimeUnit.SECONDS)
         .build()
 
-    private val toolExecutor = PlaygroundToolExecutor(application)
+    private val toolExecutor = PlaygroundToolExecutor(
+        context = application,
+        knowledgeStore = container.knowledgeStore,
+        downloadsExporter = container.downloadsExporter,
+    )
 
     private var playgroundJob: Job? = null
 
     init {
         viewModelScope.launch {
             _backendAvailability.value = container.coordinator.availabilitySnapshot()
+            refreshTitaniumBridge()
         }
         viewModelScope.launch {
             while (isActive) {
@@ -183,9 +209,92 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateAutoSummarizeConfig(
+        enabled: Boolean,
+        thresholdPercent: Int,
+        keepRecentMessages: Int,
+    ) {
+        val ratio = (thresholdPercent.coerceIn(50, 90) / 100.0)
+        val keep = keepRecentMessages.coerceIn(2, 16)
+        viewModelScope.launch {
+            container.serverConfigStore.update {
+                it.copy(
+                    autoSummarizeContext = enabled,
+                    summarizeThresholdRatio = ratio,
+                    keepRecentMessagesCount = keep,
+                )
+            }
+            _uiNotice.value = if (enabled) {
+                "Автосуммаризация включена ($thresholdPercent%, сохранять $keep сообщ.)"
+            } else {
+                "Автосуммаризация отключена (работает только жёсткая защита от переполнения)"
+            }
+        }
+    }
+
+    fun updateTitaniumBridgeConfig(url: String, token: String) {
+        val normalizedUrl = TitaniumMcpClient.normalizeBaseUrl(url)
+        viewModelScope.launch {
+            container.serverConfigStore.update {
+                it.copy(
+                    titaniumBridgeUrl = normalizedUrl,
+                    titaniumBridgeToken = token.trim(),
+                )
+            }
+            refreshTitaniumBridge()
+            _uiNotice.value = "Настройки Titanium MCP сохранены"
+        }
+    }
+
+    fun refreshTitaniumBridge() {
+        viewModelScope.launch {
+            val cfg = serverConfig.value
+            val health = toolExecutor.titaniumMcpClient.checkHealth(cfg.titaniumBridgeUrl)
+            _titaniumHealth.value = health
+            if (health.reachable) {
+                runCatching {
+                    toolExecutor.titaniumMcpClient.listTools(
+                        baseUrl = cfg.titaniumBridgeUrl,
+                        bearerToken = cfg.titaniumBridgeToken,
+                        forceRefresh = true,
+                    )
+                }
+            }
+        }
+    }
+
+    fun importTitaniumTokenFromUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val cr = getApplication<Application>().contentResolver
+                val tok = cr.openInputStream(uri)?.bufferedReader()?.use { it.readText().trim() }
+                    ?: error("Не удалось прочитать .bridge_token")
+                require(tok.length >= 16) { "Файл не похож на Bearer-токен (.bridge_token)" }
+                container.serverConfigStore.update { it.copy(titaniumBridgeToken = tok) }
+                refreshTitaniumBridge()
+            }.onSuccess {
+                _uiNotice.value = "Bearer-токен Titanium MCP импортирован"
+            }.onFailure { err ->
+                _uiNotice.value = "Ошибка импорта токена: ${err.message}"
+            }
+        }
+    }
+
     fun setDefaultModel(modelId: String?) {
         viewModelScope.launch {
             container.serverConfigStore.update { it.copy(defaultModelId = modelId) }
+        }
+    }
+
+    fun attachTokenizerToModel(modelId: String, uri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                container.modelRegistryStore.attachTokenizerFromUri(modelId, uri)
+            }.onSuccess { updated ->
+                _uiNotice.value = "Токенизатор подключён к ${updated.displayName}"
+            }.onFailure { err ->
+                _uiNotice.value = "Ошибка подключения токенизатора: ${err.message}"
+            }
         }
     }
 
@@ -208,9 +317,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 container.coordinator.preload(model)
             }.onSuccess {
-                _uiNotice.value = "Модель ${model.displayName} активна (${runtimeState.value.activeAccelerator})"
+                val acc = runtimeState.value.acceleratorFor(model.id)
+                _uiNotice.value = "Модель ${model.displayName} активна ($acc)"
             }.onFailure { err ->
                 _uiNotice.value = "Ошибка загрузки: ${err.message}"
+            }
+        }
+    }
+
+    fun unloadModelSlot(isEmbedding: Boolean) {
+        viewModelScope.launch {
+            if (isEmbedding) {
+                container.coordinator.unloadEmbedding()
+                _uiNotice.value = "Embedding-модель выгружена"
+            } else {
+                container.coordinator.unloadLlm()
+                _uiNotice.value = "LLM-модель выгружена"
             }
         }
     }
@@ -218,7 +340,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun unloadCurrentModel() {
         viewModelScope.launch {
             container.coordinator.unloadAll()
-            _uiNotice.value = "Модель выгружена из памяти"
+            _uiNotice.value = "Все модели выгружены из памяти"
         }
     }
 
@@ -268,6 +390,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedRepoId = repoId,
             isLoadingFiles = true,
             repoFiles = emptyList(),
+            companionTokenizer = null,
             error = null,
         )
         viewModelScope.launch {
@@ -276,8 +399,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     repoId = repoId,
                     token = serverConfig.value.huggingFaceToken,
                 )
-            }.onSuccess { files ->
-                _hfBrowser.value = _hfBrowser.value.copy(isLoadingFiles = false, repoFiles = files)
+            }.onSuccess { result ->
+                _hfBrowser.value = _hfBrowser.value.copy(
+                    isLoadingFiles = false,
+                    repoFiles = result.modelFiles,
+                    companionTokenizer = result.companionTokenizer,
+                )
             }.onFailure { err ->
                 _hfBrowser.value = _hfBrowser.value.copy(
                     isLoadingFiles = false,
@@ -288,19 +415,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadHfFile(repoId: String, file: HfSiblingFile) {
+        val companion = if (file.rfilename.lowercase().endsWith(".tflite")) {
+            _hfBrowser.value.companionTokenizer
+        } else {
+            null
+        }
+        val companionDestName = companion?.let {
+            "${file.rfilename.substringAfterLast('/').substringBeforeLast('.')}.sentencepiece.model"
+        }
         container.downloadManager.startDownload(
             url = file.downloadUrl(repoId),
             fileName = file.rfilename,
             sourceRepo = repoId,
             bearerToken = serverConfig.value.huggingFaceToken,
+            companionUrl = companion?.downloadUrl(repoId),
+            companionFileName = companionDestName,
         )
         _uiNotice.value = "Скачивание ${file.rfilename.substringAfterLast('/')} начато"
+    }
+
+    fun downloadRecommendedModel(spec: RecommendedModelSpec) {
+        val companionDestName = spec.companionTokenizerFile?.let {
+            "${spec.fileName.substringBeforeLast('.')}.sentencepiece.model"
+        }
+        container.downloadManager.startDownload(
+            url = spec.downloadUrl(),
+            fileName = spec.fileName,
+            sourceRepo = spec.repoId,
+            bearerToken = serverConfig.value.huggingFaceToken,
+            companionUrl = spec.companionDownloadUrl(),
+            companionFileName = companionDestName,
+        )
+        _uiNotice.value = "Скачивание ${spec.title} начато"
     }
 
     fun downloadDirectUrl(url: String) {
         val trimmed = url.trim()
         if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
-            _uiNotice.value = "Укажите корректный HTTP/HTTPS URL файла .litertlm или .gguf"
+            _uiNotice.value = "Укажите корректный HTTP/HTTPS URL файла .litertlm, .tflite или .gguf"
             return
         }
         val guessedName = trimmed.substringBefore('?').substringAfterLast('/')
@@ -325,10 +477,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearLogs() = container.serverLogStore.clear()
 
+    fun deleteKnowledgeDocument(docId: Long) {
+        viewModelScope.launch {
+            container.knowledgeStore.deleteDocument(docId)
+            _uiNotice.value = "Документ удалён из базы знаний"
+        }
+    }
+
+    fun deleteKnowledgeLesson(lessonId: Long) {
+        viewModelScope.launch {
+            container.knowledgeStore.deleteLesson(lessonId)
+            _uiNotice.value = "Правило опыта удалено"
+        }
+    }
+
+    fun addManualLesson(trigger: String, rule: String) {
+        if (rule.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                container.knowledgeStore.saveLesson(triggerText = trigger, ruleText = rule, source = "user")
+            }.onSuccess {
+                _uiNotice.value = "Урок сохранён в память"
+            }.onFailure { err ->
+                _uiNotice.value = err.message ?: "Не удалось сохранить урок"
+            }
+        }
+    }
+
     // --- Playground controls ---
 
     fun updatePlayground(transform: (PlaygroundState) -> PlaygroundState) {
         _playground.value = transform(_playground.value)
+    }
+
+    fun setTitaniumToolsEnabled(enabled: Boolean) {
+        _playground.value = _playground.value.copy(enableTitaniumTools = enabled)
+        if (enabled) {
+            refreshTitaniumBridge()
+        }
     }
 
     fun attachPlaygroundImage(uri: Uri) {
@@ -363,6 +549,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _playground.value = _playground.value.copy(
             chatMessages = emptyList(),
             apiHistory = emptyList(),
+            estimatedPromptTokens = 0,
             streamingResponseText = "",
             streamingReasoningText = "",
             streamingToolStatus = "",
@@ -380,12 +567,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             return
         }
+        val chatCandidates = models.value.filter { !it.capabilities.isEmbeddingModel }
         val modelId = state.selectedModelId
-            ?: serverConfig.value.defaultModelId
+            ?: serverConfig.value.defaultModelId?.takeIf { def -> models.value.any { it.id == def && !it.capabilities.isEmbeddingModel } }
+            ?: chatCandidates.firstOrNull()?.id
             ?: models.value.firstOrNull()?.id
         if (modelId == null) {
             _playground.value = state.copy(
-                lastError = "Нет установленных моделей. Импортируйте или скачайте .litertlm / .gguf модель."
+                lastError = "Нет установленных моделей. Скачайте Gemma 4 или импортируйте файл."
             )
             return
         }
@@ -430,16 +619,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var finalAnswerText = ""
 
                 try {
-                    val maxToolRounds = 4
+                    val recalledLessons = if (state.enableKnowledgeTools && !state.enforceJsonOutput) {
+                        runCatching { container.knowledgeStore.matchLessons(userPromptText, limit = 2) }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+                    val maxToolRounds = 6
                     for (round in 0..maxToolRounds) {
                         if (!isActive) break
+                        val curState = _playground.value
                         val payloadJson = buildPlaygroundPayload(
                             modelId = modelId,
-                            state = _playground.value,
+                            state = curState,
                             history = workingApiHistory,
+                            recalledLessons = recalledLessons,
                         )
-                        _playground.value = _playground.value.copy(
+                        val estTok = (payloadJson.length / 3).coerceAtLeast(1)
+                        _playground.value = curState.copy(
                             lastRawRequest = payloadJson,
+                            estimatedPromptTokens = estTok,
                             streamingResponseText = "",
                             streamingReasoningText = allReasoning.toString(),
                         )
@@ -450,9 +648,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             allReasoning.append(turnResult.reasoning)
                         }
 
-                        if (turnResult.toolCalls.isEmpty() ||
-                            (!_playground.value.enableDeviceTools && !_playground.value.enableWebTools)
-                        ) {
+                        val anyToolsEnabled = curState.enableDeviceTools ||
+                            curState.enableWebTools ||
+                            curState.enableTitaniumTools ||
+                            curState.enableKnowledgeTools
+                        if (turnResult.toolCalls.isEmpty() || !anyToolsEnabled) {
                             finalAnswerText = turnResult.text
                             val assistantApiMsg = buildJsonObject {
                                 put("role", JsonPrimitive("assistant"))
@@ -491,12 +691,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         )
 
-                        // Execute each requested tool locally and append role="tool" responses
+                        // Execute each requested tool locally (or via Titanium MCP) and append role="tool" responses
+                        val cfg = serverConfig.value
                         for (tc in turnResult.toolCalls) {
                             _playground.value = _playground.value.copy(
-                                streamingToolStatus = "Вызов ${tc.name}(${tc.arguments})…"
+                                streamingToolStatus = "Вызов ${tc.name}(${tc.arguments.take(80)})…"
                             )
-                            val toolOutput = toolExecutor.execute(tc.name, tc.arguments)
+                            val toolOutput = toolExecutor.execute(
+                                name = tc.name,
+                                argumentsJson = tc.arguments,
+                                titaniumBridgeUrl = cfg.titaniumBridgeUrl,
+                                titaniumBridgeToken = cfg.titaniumBridgeToken,
+                            )
                             allToolLogs.add(
                                 PlaygroundToolLog(
                                     toolName = tc.name,
@@ -515,6 +721,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
+                    val finalEstTokens = (workingApiHistory.toString().length / 3).coerceAtLeast(1)
                     val assistantUiMsg = PlaygroundChatMessage(
                         id = "a-${System.currentTimeMillis()}",
                         role = "assistant",
@@ -525,6 +732,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _playground.value = _playground.value.copy(
                         chatMessages = _playground.value.chatMessages + assistantUiMsg,
                         apiHistory = workingApiHistory.toList(),
+                        estimatedPromptTokens = finalEstTokens,
                         streamingResponseText = "",
                         streamingReasoningText = "",
                         streamingToolStatus = "",
@@ -676,10 +884,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         modelId: String,
         state: PlaygroundState,
         history: List<JsonObject>,
+        recalledLessons: List<KnowledgeLesson> = emptyList(),
     ): String {
+        val todayDate = SimpleDateFormat("yyyy-MM-dd (EEEE)", Locale.US).format(Date())
         val effectiveSystemPrompt = buildString {
             if (state.systemPrompt.isNotBlank()) {
                 append(state.systemPrompt.trim())
+            }
+            if ((state.enableWebTools || state.enableTitaniumTools || state.enableKnowledgeTools) && !state.enforceJsonOutput) {
+                if (isNotEmpty()) append("\n\n")
+                append("Current local date: $todayDate.")
+            }
+            if (state.enableKnowledgeTools && !state.enforceJsonOutput) {
+                val skillList = container.knowledgeStore.skills.value.joinToString(", ") { it.name }
+                if (isNotEmpty()) append("\n\n")
+                append("Local Knowledge & Memory: use rag_search for saved documents/transcripts, save_to_downloads for saving files, rag_save_lesson to remember user rules, and skill_load(name) for recipes [$skillList].")
+                if (recalledLessons.isNotEmpty()) {
+                    append("\nRelevant learned lessons:\n")
+                    recalledLessons.forEach { lesson ->
+                        append("- [${lesson.triggerText}]: ${lesson.ruleText}\n")
+                    }
+                }
             }
             if (state.enableWebTools && !state.enforceJsonOutput) {
                 if (isNotEmpty()) append("\n\n")
@@ -688,6 +913,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "- Web search: https://lite.duckduckgo.com/lite/?q=<URL_ENCODED_QUERY>\n" +
                         "- Recent news: https://news.google.com/rss/search?q=<URL_ENCODED_QUERY>&hl=ru&gl=RU&ceid=RU:ru\n" +
                         "- You can also fetch any URL from the search results using fetch_webpage(url) to read full details."
+                )
+            }
+            if (state.enableTitaniumTools && !state.enforceJsonOutput) {
+                if (isNotEmpty()) append("\n\n")
+                append(
+                    "To control the user's live Titanium Android browser, use the titanium_* MCP tools:\n" +
+                        "- Prefer opening direct search/info URLs with titanium_navigate (e.g. https://lite.duckduckgo.com/lite/?q=..., https://wttr.in/Moscow?lang=ru, or target site) without inventing past dates.\n" +
+                        "- If a page is still loading after titanium_navigate, call titanium_snapshot(refresh=true) to read the updated tab.\n" +
+                        "- Use titanium_inspect_ui, titanium_click_text, titanium_type, titanium_scroll, and titanium_get_links to interact with pages."
                 )
             }
         }
@@ -707,13 +941,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val toolsArray = toolExecutor.buildOpenAiToolSchemas(
             enableDeviceTools = state.enableDeviceTools,
             enableWebTools = state.enableWebTools,
+            enableTitaniumTools = state.enableTitaniumTools,
+            enableKnowledgeTools = state.enableKnowledgeTools,
         )
+        val effectiveThinking = state.enableThinking &&
+            !(state.fastToolCalling && toolsArray.isNotEmpty() && !state.enforceJsonOutput)
 
         val root = buildJsonObject {
             put("model", JsonPrimitive(modelId))
             put("messages", messages)
             put("stream", JsonPrimitive(true))
-            put("enable_thinking", JsonPrimitive(state.enableThinking))
+            put("enable_thinking", JsonPrimitive(effectiveThinking))
             if (state.enforceJsonOutput) {
                 put(
                     "response_format",

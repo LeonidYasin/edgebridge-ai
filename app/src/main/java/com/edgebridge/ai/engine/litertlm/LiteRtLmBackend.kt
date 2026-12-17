@@ -74,13 +74,18 @@ class LiteRtLmBackend(
 
     override val engineType: EngineType = EngineType.LITERT_LM
 
-    private val engineMutex = Mutex()
+    private val llmMutex = Mutex()
+    private val embeddingMutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
 
-    private var loadedModel: RegisteredModel? = null
+    private var loadedLlmModel: RegisteredModel? = null
     private var llmEngine: Engine? = null
+    private var llmAcceleratorLabel: String? = null
+
+    private var loadedEmbeddingModel: RegisteredModel? = null
     private var embeddingEngine: EmbeddingEngine? = null
-    private var activeAcceleratorLabel: String? = null
+    private var embeddingAcceleratorLabel: String? = null
+
     private var activeConversation: Conversation? = null
     private var cachedHistory: CachedTurnHistory? = null
 
@@ -165,35 +170,58 @@ class LiteRtLmBackend(
     }
 
     override suspend fun ensureLoaded(model: RegisteredModel) {
-        engineMutex.withLock {
-            if (loadedModel?.id == model.id && (llmEngine != null || embeddingEngine != null)) {
-                return
+        if (model.capabilities.isEmbeddingModel) {
+            embeddingMutex.withLock {
+                if (loadedEmbeddingModel?.id == model.id && embeddingEngine != null) return
+                unloadEmbeddingLocked()
+                withContext(Dispatchers.IO) {
+                    loadEmbeddingModelLocked(model)
+                }
             }
-            unloadLocked()
-            withContext(Dispatchers.IO) {
-                loadModelLocked(model)
+        } else {
+            llmMutex.withLock {
+                if (loadedLlmModel?.id == model.id && llmEngine != null) return
+                unloadLlmLocked()
+                withContext(Dispatchers.IO) {
+                    loadLlmModelLocked(model)
+                }
             }
         }
     }
 
     override suspend fun unload() {
-        engineMutex.withLock {
-            unloadLocked()
-        }
+        llmMutex.withLock { unloadLlmLocked() }
+        embeddingMutex.withLock { unloadEmbeddingLocked() }
     }
 
-    override fun loadedModelId(): String? = loadedModel?.id
+    override suspend fun unloadLlm() {
+        llmMutex.withLock { unloadLlmLocked() }
+    }
 
-    override fun activeAcceleratorName(): String? = activeAcceleratorLabel
+    override suspend fun unloadEmbedding() {
+        embeddingMutex.withLock { unloadEmbeddingLocked() }
+    }
+
+    override fun loadedModelId(): String? = loadedLlmModel?.id ?: loadedEmbeddingModel?.id
+
+    override fun loadedLlmModelId(): String? = loadedLlmModel?.id
+
+    override fun loadedEmbeddingModelId(): String? = loadedEmbeddingModel?.id
+
+    override fun activeAcceleratorName(): String? = llmAcceleratorLabel ?: embeddingAcceleratorLabel
+
+    override fun llmAcceleratorName(): String? = llmAcceleratorLabel
+
+    override fun embeddingAcceleratorName(): String? = embeddingAcceleratorLabel
 
     override fun streamChatCompletion(
         model: RegisteredModel,
         request: NormalizedChatRequest,
     ): Flow<InferenceStreamEvent> = callbackFlow {
-        val engine = engineMutex.withLock {
-            if (loadedModel?.id != model.id || llmEngine == null) {
-                unloadLocked()
-                loadModelLocked(model)
+        val engine = llmMutex.withLock {
+            if (loadedLlmModel?.id != model.id || llmEngine == null) {
+                unloadLlmLocked()
+                loadLlmModelLocked(model)
             }
             llmEngine
         }
@@ -263,7 +291,7 @@ class LiteRtLmBackend(
         val toolCallIdToName = buildToolCallNameIndex(nonSystemMessages)
 
         val conversation: Conversation = try {
-            engineMutex.withLock {
+            llmMutex.withLock {
                 when (reuseDecision) {
                     is SessionMatchDecision.ReuseAndSendDelta -> {
                         val existing = activeConversation
@@ -407,24 +435,29 @@ class LiteRtLmBackend(
                         }
                     }
 
+                    @OptIn(ExperimentalApi::class)
                     override fun onDone() {
                         activeGeneratingConversation = null
                         val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                        val benchmark = runCatching { conversation.getBenchmarkInfo() }.getOrNull()
                         val tokensAfter = runCatching { conversation.getTokenCount() }.getOrDefault(tokensBefore)
-                        val kvDelta = (tokensAfter - tokensBefore).coerceAtLeast(0)
-                        val textAndThoughtEstimate = estimateTokenCount(
+                        val toolCallChars = collectedToolCalls.sumOf { it.function.name.length + it.function.arguments.length + 12 }
+                        val textAndThoughtEstimate = (estimateTokenCount(
                             textAccumulator.toString() + reasoningAccumulator.toString()
-                        ).coerceAtLeast(chunkCounter)
-                        val estimatedCompletion = maxOf(kvDelta, textAndThoughtEstimate)
-                        val promptTokens = (tokensAfter - kvDelta).coerceAtLeast(
-                            estimateTokenCount(nonSystemMessages.joinToString(" ") { OpenAiContentPartsText(it.parts) })
-                        )
-                        val tps = estimatedCompletion * 1000.0 / elapsedMs.toDouble()
+                        ) + (toolCallChars / 3)).coerceAtLeast(chunkCounter.coerceAtLeast(1))
+
+                        val completionTokens = benchmark?.lastDecodeTokenCount?.takeIf { it > 0 }
+                            ?: textAndThoughtEstimate
+                        val promptTokens = benchmark?.lastPrefillTokenCount?.takeIf { it > 0 }
+                            ?: tokensBefore.takeIf { it > 0 }
+                            ?: ContextAutoSummarizer.estimateRequestTokens(request)
+                        val tps = benchmark?.lastDecodeTokensPerSecond?.takeIf { it > 0.0 }
+                            ?: (completionTokens * 1000.0 / elapsedMs.toDouble())
 
                         val finishReason = when {
                             collectedToolCalls.isNotEmpty() -> "tool_calls"
                             stoppedBySequence -> "stop"
-                            request.maxTokens != null && estimatedCompletion >= request.maxTokens -> "length"
+                            request.maxTokens != null && completionTokens >= request.maxTokens -> "length"
                             else -> "stop"
                         }
 
@@ -442,7 +475,7 @@ class LiteRtLmBackend(
                             InferenceStreamEvent.Completed(
                                 finishReason = finishReason,
                                 promptTokens = promptTokens,
-                                completionTokens = estimatedCompletion,
+                                completionTokens = completionTokens,
                                 totalTimeMs = elapsedMs,
                                 tokensPerSecond = tps,
                             )
@@ -501,10 +534,10 @@ class LiteRtLmBackend(
         inputs: List<String>,
         dimensions: Int?,
     ): EmbeddingResult = withContext(Dispatchers.IO) {
-        val embEngine = engineMutex.withLock {
-            if (loadedModel?.id != model.id || embeddingEngine == null) {
-                unloadLocked()
-                loadModelLocked(model)
+        val embEngine = embeddingMutex.withLock {
+            if (loadedEmbeddingModel?.id != model.id || embeddingEngine == null) {
+                unloadEmbeddingLocked()
+                loadEmbeddingModelLocked(model)
             }
             embeddingEngine
         } ?: throw IllegalStateException(
@@ -534,44 +567,49 @@ class LiteRtLmBackend(
         ) {
             unload()
         } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-            engineMutex.withLock {
+            llmMutex.withLock {
                 closeConversationLocked()
             }
         }
     }
 
     @OptIn(ExperimentalApi::class)
-    private fun loadModelLocked(model: RegisteredModel) {
+    private fun loadEmbeddingModelLocked(model: RegisteredModel) {
         val cacheDir = File(context.cacheDir, "litertlm_cache/${model.id}").apply { mkdirs() }
         val candidates = resolveAcceleratorCandidates(model)
-
-        if (model.capabilities.isEmbeddingModel) {
-            var lastError: Throwable? = null
-            for ((label, backend) in candidates) {
-                try {
-                    val cfg = EmbeddingEngineConfig(
-                        modelPath = model.filePath,
-                        backend = backend,
-                        visionBackend = if (model.capabilities.supportsVision) Backend.GPU() else null,
-                        audioBackend = if (model.capabilities.supportsAudio) Backend.CPU(model.runtimeSettings.cpuThreads) else null,
-                        cacheDir = cacheDir.absolutePath,
-                    )
-                    val engine = EmbeddingEngine(cfg)
-                    engine.initialize()
-                    embeddingEngine = engine
-                    loadedModel = model
-                    activeAcceleratorLabel = label
-                    return
-                } catch (t: Throwable) {
-                    lastError = t
-                }
+        var lastError: Throwable? = null
+        for ((label, backend) in candidates) {
+            try {
+                val cfg = EmbeddingEngineConfig(
+                    modelPath = model.filePath,
+                    backend = backend,
+                    visionBackend = if (model.capabilities.supportsVision) Backend.GPU() else null,
+                    audioBackend = if (model.capabilities.supportsAudio) Backend.CPU(model.runtimeSettings.cpuThreads) else null,
+                    cacheDir = cacheDir.absolutePath,
+                )
+                val engine = EmbeddingEngine(cfg)
+                engine.initialize()
+                embeddingEngine = engine
+                loadedEmbeddingModel = model
+                embeddingAcceleratorLabel = label
+                return
+            } catch (t: Throwable) {
+                lastError = t
             }
-            throw IllegalStateException(
-                "Unable to initialize EmbeddingEngine for ${model.displayName}: ${lastError?.message}",
-                lastError,
-            )
         }
+        throw IllegalStateException(
+            "Unable to initialize EmbeddingEngine for ${model.displayName}: ${lastError?.message}",
+            lastError,
+        )
+    }
 
+    @OptIn(ExperimentalApi::class)
+    private fun loadLlmModelLocked(model: RegisteredModel) {
+        if (model.capabilities.isEmbeddingModel) {
+            throw IllegalStateException("Model ${model.displayName} is an embedding model and cannot be loaded as an LLM.")
+        }
+        val cacheDir = File(context.cacheDir, "litertlm_cache/${model.id}").apply { mkdirs() }
+        val candidates = resolveAcceleratorCandidates(model)
         ExperimentalFlags.enableBenchmark = true
         var lastError: Throwable? = null
         for ((label, backend) in candidates) {
@@ -597,8 +635,8 @@ class LiteRtLmBackend(
                 val engine = Engine(cfg)
                 engine.initialize()
                 llmEngine = engine
-                loadedModel = model
-                activeAcceleratorLabel = label
+                loadedLlmModel = model
+                llmAcceleratorLabel = label
                 return
             } catch (t: Throwable) {
                 lastError = t
@@ -787,14 +825,19 @@ class LiteRtLmBackend(
         }
     }
 
-    private fun unloadLocked() {
+    private fun unloadLlmLocked() {
         closeConversationLocked()
         runCatching { llmEngine?.close() }
         llmEngine = null
+        loadedLlmModel = null
+        llmAcceleratorLabel = null
+    }
+
+    private fun unloadEmbeddingLocked() {
         runCatching { embeddingEngine?.close() }
         embeddingEngine = null
-        loadedModel = null
-        activeAcceleratorLabel = null
+        loadedEmbeddingModel = null
+        embeddingAcceleratorLabel = null
     }
 
     private fun closeConversationLocked() {

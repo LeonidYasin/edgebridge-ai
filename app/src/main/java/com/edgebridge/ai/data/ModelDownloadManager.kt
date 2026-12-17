@@ -41,6 +41,8 @@ data class ActiveDownloadState(
     val phase: DownloadPhase,
     val errorMessage: String? = null,
     val attempt: Int = 1,
+    val companionUrl: String? = null,
+    val companionFileName: String? = null,
 ) {
     val progressFraction: Float?
         get() = if (totalBytes > 0L) (bytesDownloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else null
@@ -80,6 +82,8 @@ class ModelDownloadManager(
         fileName: String,
         sourceRepo: String?,
         bearerToken: String = "",
+        companionUrl: String? = null,
+        companionFileName: String? = null,
     ): String {
         val safeName = sanitizeFileName(fileName)
         // Cancel any previous in-flight download targeting the exact same file so sockets & partFile are released.
@@ -108,6 +112,8 @@ class ModelDownloadManager(
                 phase = DownloadPhase.DOWNLOADING,
                 errorMessage = null,
                 attempt = 1,
+                companionUrl = companionUrl?.trim()?.takeIf { it.isNotEmpty() },
+                companionFileName = companionFileName,
             )
         )
 
@@ -123,6 +129,8 @@ class ModelDownloadManager(
                     bearerToken = bearerToken.trim(),
                     partFile = partFile,
                     targetFile = targetFile,
+                    companionUrl = companionUrl?.trim()?.takeIf { it.isNotEmpty() },
+                    companionFileName = companionFileName,
                 )
             } finally {
                 activeCalls.remove(downloadId)
@@ -141,6 +149,8 @@ class ModelDownloadManager(
             fileName = existing.fileName,
             sourceRepo = existing.sourceRepo,
             bearerToken = bearerToken,
+            companionUrl = existing.companionUrl,
+            companionFileName = existing.companionFileName,
         )
     }
 
@@ -169,6 +179,8 @@ class ModelDownloadManager(
         bearerToken: String,
         partFile: File,
         targetFile: File,
+        companionUrl: String? = null,
+        companionFileName: String? = null,
     ) {
         val maxAttempts = 4
         var lastError: Throwable? = null
@@ -203,6 +215,26 @@ class ModelDownloadManager(
                 if (!partFile.renameTo(targetFile)) {
                     partFile.copyTo(targetFile, overwrite = true)
                     partFile.delete()
+                }
+
+                if (companionUrl != null) {
+                    val tokName = companionFileName?.let(::sanitizeFileName)
+                        ?: "${targetFile.nameWithoutExtension}.sentencepiece.model"
+                    val tokPart = File(modelsDir, "$tokName.part")
+                    val tokTarget = File(modelsDir, tokName)
+                    runCatching {
+                        downloadOnce(
+                            downloadId = downloadId,
+                            url = companionUrl,
+                            bearerToken = bearerToken,
+                            partFile = tokPart,
+                        )
+                        if (tokTarget.exists()) tokTarget.delete()
+                        if (!tokPart.renameTo(tokTarget)) {
+                            tokPart.copyTo(tokTarget, overwrite = true)
+                            tokPart.delete()
+                        }
+                    }
                 }
 
                 updateState(downloadId) {

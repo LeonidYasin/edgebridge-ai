@@ -13,9 +13,21 @@ interface InferenceBackend {
 
     suspend fun unload()
 
+    suspend fun unloadLlm() = unload()
+
+    suspend fun unloadEmbedding() = Unit
+
     fun loadedModelId(): String?
 
+    fun loadedLlmModelId(): String? = loadedModelId()
+
+    fun loadedEmbeddingModelId(): String? = null
+
     fun activeAcceleratorName(): String?
+
+    fun llmAcceleratorName(): String? = activeAcceleratorName()
+
+    fun embeddingAcceleratorName(): String? = null
 
     fun streamChatCompletion(
         model: RegisteredModel,

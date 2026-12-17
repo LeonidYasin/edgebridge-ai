@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,7 +30,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -37,7 +39,6 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
@@ -47,7 +48,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -89,10 +89,18 @@ import com.edgebridge.ai.core.AcceleratorPreference
 import com.edgebridge.ai.core.ActiveRuntimeState
 import com.edgebridge.ai.core.BackendAvailability
 import com.edgebridge.ai.core.EngineType
+import com.edgebridge.ai.core.ModelFormat
 import com.edgebridge.ai.core.ModelRuntimeSettings
 import com.edgebridge.ai.core.RegisteredModel
 import com.edgebridge.ai.data.ActiveDownloadState
 import com.edgebridge.ai.data.DownloadPhase
+import com.edgebridge.ai.data.KnowledgeDocument
+import com.edgebridge.ai.data.KnowledgeLesson
+import com.edgebridge.ai.data.KnowledgeSkill
+import com.edgebridge.ai.data.KnowledgeStats
+import com.edgebridge.ai.data.RecommendedModelSpec
+import com.edgebridge.ai.data.RecommendedModelsCatalog
+import com.edgebridge.ai.data.RecommendedRole
 import com.edgebridge.ai.data.ServerConfig
 import com.edgebridge.ai.data.ServerRequestLog
 import com.edgebridge.ai.server.LocalServerStatus
@@ -104,7 +112,7 @@ import java.util.Locale
 private enum class AppTab(val label: String) {
     SERVER("Сервер"),
     MODELS("Модели"),
-    PLAYGROUND("Тест API"),
+    CHAT("Чат"),
     LOGS("Логи"),
 }
 
@@ -122,6 +130,11 @@ fun EdgeBridgeMainScreen(viewModel: MainViewModel) {
     val availability by viewModel.backendAvailability.collectAsStateWithLifecycle()
     val playground by viewModel.playground.collectAsStateWithLifecycle()
     val hfBrowser by viewModel.hfBrowser.collectAsStateWithLifecycle()
+    val titaniumHealth by viewModel.titaniumHealth.collectAsStateWithLifecycle()
+    val knowledgeStats by viewModel.knowledgeStats.collectAsStateWithLifecycle()
+    val knowledgeDocuments by viewModel.knowledgeDocuments.collectAsStateWithLifecycle()
+    val knowledgeLessons by viewModel.knowledgeLessons.collectAsStateWithLifecycle()
+    val knowledgeSkills by viewModel.knowledgeSkills.collectAsStateWithLifecycle()
     val uiNotice by viewModel.uiNotice.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -131,6 +144,7 @@ fun EdgeBridgeMainScreen(viewModel: MainViewModel) {
     var showHelp by remember { mutableStateOf(false) }
     var showHfDialog by remember { mutableStateOf(false) }
     var editingModel by remember { mutableStateOf<RegisteredModel?>(null) }
+    var tokenizerTargetModelId by remember { mutableStateOf<String?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -152,10 +166,37 @@ fun EdgeBridgeMainScreen(viewModel: MainViewModel) {
         if (uri != null) viewModel.importLocalModel(uri)
     }
 
+    val importTokenizerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        val modelId = tokenizerTargetModelId
+        tokenizerTargetModelId = null
+        if (uri != null && modelId != null) {
+            viewModel.attachTokenizerToModel(modelId, uri)
+        }
+    }
+
+    val importTitaniumTokenLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) viewModel.importTitaniumTokenFromUri(uri)
+    }
+
     val attachImageLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) viewModel.attachPlaygroundImage(uri)
+    }
+
+    val startServerWithPermissionCheck: () -> Unit = {
+        if (!serverStatus.isRunning &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            viewModel.toggleServer()
+        }
     }
 
     Scaffold(
@@ -213,7 +254,7 @@ fun EdgeBridgeMainScreen(viewModel: MainViewModel) {
                     val icon = when (tab) {
                         AppTab.SERVER -> Icons.Default.Memory
                         AppTab.MODELS -> Icons.Default.CloudDownload
-                        AppTab.PLAYGROUND -> Icons.Default.Send
+                        AppTab.CHAT -> Icons.AutoMirrored.Filled.Send
                         AppTab.LOGS -> Icons.Default.Terminal
                     }
                     NavigationBarItem(
@@ -229,7 +270,9 @@ fun EdgeBridgeMainScreen(viewModel: MainViewModel) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding(),
         ) {
             when (AppTab.entries[selectedTab]) {
                 AppTab.SERVER -> ServerTab(
@@ -239,21 +282,25 @@ fun EdgeBridgeMainScreen(viewModel: MainViewModel) {
                     memory = memory,
                     availability = availability,
                     models = models,
-                    onToggleServer = {
-                        if (!serverStatus.isRunning &&
-                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                        ) {
-                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        } else {
-                            viewModel.toggleServer()
-                        }
-                    },
+                    titaniumHealth = titaniumHealth,
+                    onToggleServer = startServerWithPermissionCheck,
                     onUpdatePort = viewModel::updateServerPort,
                     onSetApiKeyEnabled = viewModel::setApiKeyEnabled,
                     onRegenerateApiKey = viewModel::regenerateApiKey,
                     onUpdateHfToken = viewModel::updateHuggingFaceToken,
-                    onUnloadModel = viewModel::unloadCurrentModel,
+                    onUpdateAutoSummarize = viewModel::updateAutoSummarizeConfig,
+                    onUpdateTitaniumBridge = viewModel::updateTitaniumBridgeConfig,
+                    onRefreshTitaniumBridge = viewModel::refreshTitaniumBridge,
+                    onImportTitaniumToken = { importTitaniumTokenLauncher.launch(arrayOf("*/*")) },
+                    onUnloadSlot = viewModel::unloadModelSlot,
+                    onUnloadAll = viewModel::unloadCurrentModel,
+                    knowledgeStats = knowledgeStats,
+                    knowledgeDocuments = knowledgeDocuments,
+                    knowledgeLessons = knowledgeLessons,
+                    knowledgeSkills = knowledgeSkills,
+                    onDeleteKnowledgeDocument = viewModel::deleteKnowledgeDocument,
+                    onDeleteKnowledgeLesson = viewModel::deleteKnowledgeLesson,
+                    onAddManualLesson = viewModel::addManualLesson,
                     onCopyText = { label, value -> copyToClipboard(context, label, value) },
                 )
                 AppTab.MODELS -> ModelsTab(
@@ -262,15 +309,21 @@ fun EdgeBridgeMainScreen(viewModel: MainViewModel) {
                     runtimeState = runtimeState,
                     defaultModelId = serverConfig.defaultModelId,
                     availability = availability,
+                    hasHfToken = serverConfig.huggingFaceToken.isNotBlank(),
                     onImportLocal = { importModelLauncher.launch(arrayOf("*/*")) },
+                    onImportTokenizer = { modelId ->
+                        tokenizerTargetModelId = modelId
+                        importTokenizerLauncher.launch(arrayOf("*/*"))
+                    },
                     onOpenHuggingFace = {
                         showHfDialog = true
                         if (hfBrowser.repos.isEmpty() && !hfBrowser.isLoading) {
                             viewModel.searchHuggingFace(hfBrowser.query, hfBrowser.author)
                         }
                     },
+                    onDownloadRecommended = viewModel::downloadRecommendedModel,
                     onPreload = viewModel::preloadModel,
-                    onUnload = viewModel::unloadCurrentModel,
+                    onUnloadSlot = viewModel::unloadModelSlot,
                     onSetDefault = viewModel::setDefaultModel,
                     onEditSettings = { editingModel = it },
                     onDeleteModel = { viewModel.removeModel(it.id) },
@@ -278,17 +331,26 @@ fun EdgeBridgeMainScreen(viewModel: MainViewModel) {
                     onRetryDownload = viewModel::retryDownload,
                     onDismissDownload = viewModel::dismissDownload,
                 )
-                AppTab.PLAYGROUND -> PlaygroundTab(
+                AppTab.CHAT -> ChatTab(
                     playground = playground,
                     models = models,
                     defaultModelId = serverConfig.defaultModelId,
                     serverRunning = serverStatus.isRunning,
+                    runtimeState = runtimeState,
+                    titaniumHealth = titaniumHealth,
+                    autoSummarizeEnabled = serverConfig.autoSummarizeContext,
                     onUpdate = viewModel::updatePlayground,
+                    onToggleTitaniumTools = viewModel::setTitaniumToolsEnabled,
+                    onStartServer = startServerWithPermissionCheck,
+                    onGoToModels = { selectedTab = AppTab.MODELS.ordinal },
                     onAttachImage = { attachImageLauncher.launch(arrayOf("image/*")) },
                     onClearImage = viewModel::clearPlaygroundImage,
                     onClearChat = viewModel::clearPlaygroundChat,
                     onSend = viewModel::runPlaygroundRequest,
                     onCancel = viewModel::cancelPlaygroundRequest,
+                    onCopyText = { label, value ->
+                        copyToClipboard(context, label, value)
+                    },
                 )
                 AppTab.LOGS -> LogsTab(
                     logs = logs,
@@ -343,6 +405,7 @@ fun EdgeBridgeMainScreen(viewModel: MainViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ServerTab(
     serverStatus: LocalServerStatus,
@@ -351,16 +414,34 @@ private fun ServerTab(
     memory: MemorySnapshotMb,
     availability: Map<String, BackendAvailability>,
     models: List<RegisteredModel>,
+    titaniumHealth: TitaniumBridgeHealth,
     onToggleServer: () -> Unit,
     onUpdatePort: (String) -> Unit,
     onSetApiKeyEnabled: (Boolean) -> Unit,
     onRegenerateApiKey: () -> Unit,
     onUpdateHfToken: (String) -> Unit,
-    onUnloadModel: () -> Unit,
+    onUpdateAutoSummarize: (Boolean, Int, Int) -> Unit,
+    onUpdateTitaniumBridge: (String, String) -> Unit,
+    onRefreshTitaniumBridge: () -> Unit,
+    onImportTitaniumToken: () -> Unit,
+    onUnloadSlot: (isEmbedding: Boolean) -> Unit,
+    onUnloadAll: () -> Unit,
+    knowledgeStats: KnowledgeStats,
+    knowledgeDocuments: List<KnowledgeDocument>,
+    knowledgeLessons: List<KnowledgeLesson>,
+    knowledgeSkills: List<KnowledgeSkill>,
+    onDeleteKnowledgeDocument: (Long) -> Unit,
+    onDeleteKnowledgeLesson: (Long) -> Unit,
+    onAddManualLesson: (String, String) -> Unit,
     onCopyText: (String, String) -> Unit,
 ) {
     var portInput by remember(serverConfig.port) { mutableStateOf(serverConfig.port.toString()) }
     var hfTokenInput by remember(serverConfig.huggingFaceToken) { mutableStateOf(serverConfig.huggingFaceToken) }
+    var bridgeUrlInput by remember(serverConfig.titaniumBridgeUrl) { mutableStateOf(serverConfig.titaniumBridgeUrl) }
+    var bridgeTokenInput by remember(serverConfig.titaniumBridgeToken) { mutableStateOf(serverConfig.titaniumBridgeToken) }
+    var lessonTriggerInput by remember { mutableStateOf("") }
+    var lessonRuleInput by remember { mutableStateOf("") }
+    val currentThresholdPct = kotlin.math.round(serverConfig.summarizeThresholdRatio * 100).toInt()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -437,16 +518,31 @@ private fun ServerTab(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("Состояние рантайма и памяти", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Text("Активная модель: ${runtimeState.loadedModelId ?: "не загружена"}", style = MaterialTheme.typography.bodySmall)
+                    Text("Состояние рантайма и памяти (2 слота)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Движок / Ускоритель: ${runtimeState.activeEngine?.displayName ?: "—"} (${runtimeState.activeAccelerator ?: "—"})",
+                        "LLM слот: ${runtimeState.loadedLlmModelId ?: "не загружена"} (${runtimeState.llmEngineType?.displayName ?: "—"} / ${runtimeState.llmAccelerator ?: "—"})",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "Embedding слот: ${runtimeState.loadedEmbeddingModelId ?: "не загружен"} (${runtimeState.embeddingEngineType?.displayName ?: "—"} / ${runtimeState.embeddingAccelerator ?: "—"})",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Text("RAM свободно: ${memory.availableMb} MB из ${memory.totalMb} MB", style = MaterialTheme.typography.bodySmall)
-                    if (runtimeState.loadedModelId != null) {
-                        OutlinedButton(onClick = onUnloadModel) {
-                            Text("Выгрузить модель из памяти")
+                    runtimeState.lastCompactionNote?.let { note ->
+                        Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (runtimeState.loadedLlmModelId != null) {
+                            OutlinedButton(onClick = { onUnloadSlot(false) }) { Text("Выгрузить LLM") }
+                        }
+                        if (runtimeState.loadedEmbeddingModelId != null) {
+                            OutlinedButton(onClick = { onUnloadSlot(true) }) { Text("Выгрузить Embedding") }
+                        }
+                        if (runtimeState.loadedLlmModelId != null && runtimeState.loadedEmbeddingModelId != null) {
+                            OutlinedButton(onClick = onUnloadAll) { Text("Выгрузить все") }
                         }
                     }
                     HorizontalDivider()
@@ -456,6 +552,230 @@ private fun ServerTab(
                             style = MaterialTheme.typography.bodySmall,
                             color = if (info.available) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+            }
+        }
+
+        item {
+            Card {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Автосуммаризация контекста", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Сжимает старые реплики при заполнении окна (кэшируется + hard-trim защита)",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Switch(
+                            checked = serverConfig.autoSummarizeContext,
+                            onCheckedChange = { enabled ->
+                                onUpdateAutoSummarize(enabled, currentThresholdPct, serverConfig.keepRecentMessagesCount)
+                            },
+                        )
+                    }
+                    if (serverConfig.autoSummarizeContext) {
+                        Text("Порог срабатывания: $currentThresholdPct%", style = MaterialTheme.typography.labelMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(60, 72, 80).forEach { pct ->
+                                FilterChip(
+                                    selected = kotlin.math.abs(currentThresholdPct - pct) <= 4,
+                                    onClick = { onUpdateAutoSummarize(true, pct, serverConfig.keepRecentMessagesCount) },
+                                    label = { Text("$pct%") },
+                                )
+                            }
+                        }
+                        Text("Сохранять свежих сообщений: ${serverConfig.keepRecentMessagesCount}", style = MaterialTheme.typography.labelMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(4, 6, 8).forEach { keep ->
+                                FilterChip(
+                                    selected = serverConfig.keepRecentMessagesCount == keep,
+                                    onClick = { onUpdateAutoSummarize(true, currentThresholdPct, keep) },
+                                    label = { Text("$keep") },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Браузер Titanium (MCP мост)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (titaniumHealth.reachable) {
+                                    "Активен • ext ${titaniumHealth.extensionVersion ?: "?"} • polls: ${titaniumHealth.pollCount}"
+                                } else {
+                                    "Офлайн (${titaniumHealth.errorMessage ?: "запустите bridge_server.py"})"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (titaniumHealth.reachable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(onClick = onRefreshTitaniumBridge) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Проверить мост Titanium")
+                        }
+                    }
+                    titaniumHealth.lastPageUrl?.let { url ->
+                        Text(
+                            "Активная вкладка: ${titaniumHealth.lastPageTitle ?: ""} ($url)",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    OutlinedTextField(
+                        value = bridgeUrlInput,
+                        onValueChange = { bridgeUrlInput = it },
+                        label = { Text("URL моста (по умолчанию http://127.0.0.1:8775)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = bridgeTokenInput,
+                        onValueChange = { bridgeTokenInput = it },
+                        label = { Text("Bearer токен (.bridge_token)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(onClick = onImportTitaniumToken, modifier = Modifier.weight(1f)) {
+                            Text("Файл .bridge_token", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Button(
+                            onClick = { onUpdateTitaniumBridge(bridgeUrlInput, bridgeTokenInput) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Сохранить и тест", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "База знаний (SQLite RAG), Опыт и Навыки",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "Документов: ${knowledgeStats.documentsCount} • Чанков: ${knowledgeStats.chunksCount} (векторов: ${knowledgeStats.vectorizedChunksCount}) • Уроков: ${knowledgeStats.lessonsCount} • Навыков: ${knowledgeStats.skillsCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "Embedding-модель: ${knowledgeStats.activeEmbeddingModelId ?: "не загружена (лексический fallback)"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (knowledgeSkills.isNotEmpty()) {
+                        Text(
+                            "Навыки: ${knowledgeSkills.joinToString(", ") { it.name }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (knowledgeDocuments.isNotEmpty()) {
+                        HorizontalDivider()
+                        Text("Документы в RAG:", style = MaterialTheme.typography.labelMedium)
+                        knowledgeDocuments.take(5).forEach { doc ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "${doc.title} (${doc.chunkCount} ч., ${doc.totalChars} симв.)",
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                IconButton(onClick = { onDeleteKnowledgeDocument(doc.id) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Удалить документ", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                    if (knowledgeLessons.isNotEmpty()) {
+                        HorizontalDivider()
+                        Text("Уроки опыта (${knowledgeLessons.size}):", style = MaterialTheme.typography.labelMedium)
+                        knowledgeLessons.take(5).forEach { lesson ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "[${lesson.triggerText}] ${lesson.ruleText}",
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                IconButton(onClick = { onDeleteKnowledgeLesson(lesson.id) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Удалить правило", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider()
+                    OutlinedTextField(
+                        value = lessonTriggerInput,
+                        onValueChange = { lessonTriggerInput = it },
+                        label = { Text("Триггер урока (например: YouTube конспект)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = lessonRuleInput,
+                        onValueChange = { lessonRuleInput = it },
+                        label = { Text("Правило опыта для агента") },
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = {
+                            onAddManualLesson(lessonTriggerInput, lessonRuleInput)
+                            lessonTriggerInput = ""
+                            lessonRuleInput = ""
+                        },
+                        enabled = lessonRuleInput.isNotBlank(),
+                    ) {
+                        Text("Сохранить урок в память")
                     }
                 }
             }
@@ -581,10 +901,13 @@ private fun ModelsTab(
     runtimeState: ActiveRuntimeState,
     defaultModelId: String?,
     availability: Map<String, BackendAvailability>,
+    hasHfToken: Boolean,
     onImportLocal: () -> Unit,
+    onImportTokenizer: (String) -> Unit,
     onOpenHuggingFace: () -> Unit,
+    onDownloadRecommended: (RecommendedModelSpec) -> Unit,
     onPreload: (RegisteredModel) -> Unit,
-    onUnload: () -> Unit,
+    onUnloadSlot: (isEmbedding: Boolean) -> Unit,
     onSetDefault: (String?) -> Unit,
     onEditSettings: (RegisteredModel) -> Unit,
     onDeleteModel: (RegisteredModel) -> Unit,
@@ -592,6 +915,10 @@ private fun ModelsTab(
     onRetryDownload: (String) -> Unit,
     onDismissDownload: (String) -> Unit,
 ) {
+    val hasLlmInstalled = models.any { !it.capabilities.isEmbeddingModel }
+    val hasEmbeddingInstalled = models.any { it.capabilities.isEmbeddingModel }
+    var showRecommendedMore by rememberSaveable { mutableStateOf(!hasLlmInstalled || !hasEmbeddingInstalled) }
+    var showSecondaryVariants by rememberSaveable { mutableStateOf(false) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -611,6 +938,91 @@ private fun ModelsTab(
                     Icon(Icons.Default.FolderOpen, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
                     Text("Импорт файла")
+                }
+            }
+        }
+
+        item {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = if (!hasLlmInstalled || !hasEmbeddingInstalled) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Рекомендовано для этого устройства",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                when {
+                                    !hasLlmInstalled && !hasEmbeddingInstalled -> "Оптимальный комплект (.litertlm): чат-модель + эмбеддинги"
+                                    !hasEmbeddingInstalled -> "Добавьте компактный EmbeddingGemma 2 для RAG (работает в памяти вместе с LLM)"
+                                    !hasLlmInstalled -> "Установите Gemma 4 E2B (.litertlm) для чата и агентов"
+                                    else -> "Оба типа моделей (LLM + Embedding) установлены"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        TextButton(onClick = { showRecommendedMore = !showRecommendedMore }) {
+                            Text(if (showRecommendedMore) "Скрыть" else "Показать")
+                        }
+                    }
+
+                    if (showRecommendedMore) {
+                        val primary = RecommendedModelsCatalog.entries.filter { it.isPrimaryRecommendation }
+                        val secondary = RecommendedModelsCatalog.entries.filterNot { it.isPrimaryRecommendation }
+
+                        primary.forEach { spec ->
+                            RecommendedModelRow(
+                                spec = spec,
+                                isInstalled = models.any { spec.matchesInstalledFile(it.filePath, it.sourceRepo) },
+                                activeDownload = downloads.firstOrNull { it.fileName.equals(spec.fileName, ignoreCase = true) },
+                                hasHfToken = hasHfToken,
+                                onDownload = { onDownloadRecommended(spec) },
+                            )
+                        }
+
+                        TextButton(
+                            onClick = { showSecondaryVariants = !showSecondaryVariants },
+                            contentPadding = PaddingValues(0.dp),
+                        ) {
+                            Text(
+                                if (showSecondaryVariants) {
+                                    "Скрыть доп. варианты (.litertlm и .tflite)"
+                                } else {
+                                    "Ещё варианты (Gemma 4 E4B, EmbeddingGemma 740M, .tflite)"
+                                }
+                            )
+                        }
+
+                        if (showSecondaryVariants) {
+                            secondary.forEach { spec ->
+                                RecommendedModelRow(
+                                    spec = spec,
+                                    isInstalled = models.any { spec.matchesInstalledFile(it.filePath, it.sourceRepo) },
+                                    activeDownload = downloads.firstOrNull { it.fileName.equals(spec.fileName, ignoreCase = true) },
+                                    hasHfToken = hasHfToken,
+                                    onDownload = { onDownloadRecommended(spec) },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -689,7 +1101,7 @@ private fun ModelsTab(
                     ) {
                         Text("Модели ещё не добавлены", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "Скачайте модель формата .litertlm (например, Gemma 4 E2B/E4B из litert-community) или импортируйте локальный файл .litertlm / .gguf с устройства.",
+                            "Скачайте рекомендованные модели выше или импортируйте локальный файл .litertlm / .tflite / .gguf с устройства.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -697,7 +1109,8 @@ private fun ModelsTab(
             }
         } else {
             items(models, key = { it.id }) { model ->
-                val isLoaded = runtimeState.loadedModelId == model.id
+                val isLoaded = runtimeState.isModelLoaded(model.id)
+                val loadedAccel = runtimeState.acceleratorFor(model.id)
                 val isDefault = defaultModelId == model.id
                 val llamaAvailable = availability[EngineType.LLAMA_CPP.id]?.available == true
 
@@ -743,6 +1156,14 @@ private fun ModelsTab(
                             if (model.capabilities.supportsThinking) AssistChip(onClick = {}, label = { Text("Thinking") })
                             if (model.capabilities.supportsToolCalling) AssistChip(onClick = {}, label = { Text("Tools") })
                             if (model.capabilities.isEmbeddingModel) AssistChip(onClick = {}, label = { Text("Embedding") })
+                            if (model.format == ModelFormat.TFLITE) {
+                                AssistChip(
+                                    onClick = { onImportTokenizer(model.id) },
+                                    label = {
+                                        Text(if (model.tokenizerPath != null) "Tokenizer ✓" else "Подключить .model")
+                                    },
+                                )
+                            }
                             model.capabilities.quantization?.let { q -> AssistChip(onClick = {}, label = { Text(q) }) }
                             model.capabilities.npuSocName?.let { soc -> AssistChip(onClick = {}, label = { Text("NPU: $soc") }) }
                         }
@@ -756,24 +1177,26 @@ private fun ModelsTab(
                         }
 
                         model.capabilities.inspectionError?.let { err ->
-                            Text("Предупреждение инспекции: $err", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                            Text("Заметка инспекции: $err", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (isLoaded) {
-                                OutlinedButton(onClick = onUnload) {
-                                    Text("Выгрузить (${runtimeState.activeAccelerator ?: "OK"})")
+                                OutlinedButton(onClick = { onUnloadSlot(model.capabilities.isEmbeddingModel) }) {
+                                    Text("Выгрузить (${loadedAccel ?: "OK"})")
                                 }
                             } else {
                                 Button(onClick = { onPreload(model) }) {
                                     Text("Загрузить")
                                 }
                             }
-                            FilterChip(
-                                selected = isDefault,
-                                onClick = { onSetDefault(if (isDefault) null else model.id) },
-                                label = { Text(if (isDefault) "По умолчанию ✓" else "Сделать default") },
-                            )
+                            if (!model.capabilities.isEmbeddingModel) {
+                                FilterChip(
+                                    selected = isDefault,
+                                    onClick = { onSetDefault(if (isDefault) null else model.id) },
+                                    label = { Text(if (isDefault) "По умолчанию ✓" else "Сделать default") },
+                                )
+                            }
                         }
                     }
                 }
@@ -782,245 +1205,56 @@ private fun ModelsTab(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PlaygroundTab(
-    playground: PlaygroundState,
-    models: List<RegisteredModel>,
-    defaultModelId: String?,
-    serverRunning: Boolean,
-    onUpdate: ((PlaygroundState) -> PlaygroundState) -> Unit,
-    onAttachImage: () -> Unit,
-    onClearImage: () -> Unit,
-    onClearChat: () -> Unit,
-    onSend: () -> Unit,
-    onCancel: () -> Unit,
+private fun RecommendedModelRow(
+    spec: RecommendedModelSpec,
+    isInstalled: Boolean,
+    activeDownload: ActiveDownloadState?,
+    hasHfToken: Boolean,
+    onDownload: () -> Unit,
 ) {
-    val activeModelId = playground.selectedModelId ?: defaultModelId ?: models.firstOrNull()?.id
-    var showModelMenu by remember { mutableStateOf(false) }
-    var showSystemPrompt by remember { mutableStateOf(false) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
     ) {
-        if (!serverRunning) {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                Text(
-                    "Сервер остановлен. Вкладка «Тест API» отправляет реальные HTTP/SSE запросы на 127.0.0.1 — запустите сервер на вкладке «Сервер».",
-                    modifier = Modifier.padding(12.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(modifier = Modifier.weight(1f)) {
-                OutlinedButton(onClick = { showModelMenu = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        "Модель: ${activeModelId ?: "не выбрана"}",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                DropdownMenu(expanded = showModelMenu, onDismissRequest = { showModelMenu = false }) {
-                    models.forEach { m ->
-                        DropdownMenuItem(
-                            text = { Text("${m.displayName} (${m.id})") },
-                            onClick = {
-                                onUpdate { it.copy(selectedModelId = m.id) }
-                                showModelMenu = false
-                            },
-                        )
-                    }
-                }
-            }
-            OutlinedButton(
-                onClick = onClearChat,
-                enabled = !playground.isRunning && playground.chatMessages.isNotEmpty(),
-            ) {
-                Text("Новый чат", maxLines = 1, softWrap = false)
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "Сообщений в сессии: ${playground.chatMessages.size}",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            TextButton(onClick = { showSystemPrompt = !showSystemPrompt }) {
-                Text(if (showSystemPrompt) "Скрыть System" else "System prompt")
-            }
-        }
-
-        if (showSystemPrompt) {
-            OutlinedTextField(
-                value = playground.systemPrompt,
-                onValueChange = { txt -> onUpdate { it.copy(systemPrompt = txt) } },
-                label = { Text("System prompt") },
-                modifier = Modifier.fillMaxWidth(),
-                maxLines = 3,
-            )
-        }
-
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            FilterChip(
-                selected = playground.enableThinking,
-                onClick = { onUpdate { it.copy(enableThinking = !it.enableThinking) } },
-                label = { Text("Thinking", maxLines = 1, softWrap = false) },
-            )
-            FilterChip(
-                selected = playground.enableDeviceTools,
-                onClick = { onUpdate { it.copy(enableDeviceTools = !it.enableDeviceTools) } },
-                label = { Text("Устройство", maxLines = 1, softWrap = false) },
-            )
-            FilterChip(
-                selected = playground.enableWebTools,
-                onClick = { onUpdate { it.copy(enableWebTools = !it.enableWebTools) } },
-                label = { Text("Интернет", maxLines = 1, softWrap = false) },
-            )
-            FilterChip(
-                selected = playground.enforceJsonOutput,
-                onClick = { onUpdate { it.copy(enforceJsonOutput = !it.enforceJsonOutput) } },
-                label = { Text("JSON Schema", maxLines = 1, softWrap = false) },
-            )
-        }
-
-        // Chat history timeline
-        playground.chatMessages.forEach { msg ->
-            if (msg.role == "user") {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Вы", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        msg.imageLabel?.let { img ->
-                            Text("📎 $img", style = MaterialTheme.typography.labelSmall)
-                        }
-                        Text(msg.text, style = MaterialTheme.typography.bodyMedium)
-                    }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(spec.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "${spec.badge} • ~${spec.approxSizeMb} MB" +
+                            if (spec.requiresHfToken && !hasHfToken) " • Нужен HF Token" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (spec.requiresHfToken && !hasHfToken) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                    )
                 }
-            } else {
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Ассистент", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                        if (msg.reasoning.isNotBlank()) {
-                            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-                                Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
-                                    Text("Thinking", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                                    Text(msg.reasoning, style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
-                        }
-                        msg.toolLogs.forEach { log ->
-                            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
-                                Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
-                                    Text(
-                                        "🔧 ${log.toolName}(${log.argumentsJson})",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
-                                    Text(
-                                        log.resultJson.take(280),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
-                                }
-                            }
-                        }
-                        if (msg.text.isNotBlank()) {
-                            Text(msg.text, style = MaterialTheme.typography.bodyMedium)
-                        }
+                when {
+                    isInstalled -> AssistChip(onClick = {}, label = { Text("Скачана ✓") })
+                    activeDownload?.phase == DownloadPhase.DOWNLOADING -> Text(
+                        "${activeDownload.bytesDownloaded / (1024 * 1024)} MB",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    else -> Button(
+                        onClick = onDownload,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text("Скачать", maxLines = 1, softWrap = false)
                     }
                 }
             }
-        }
-
-        if (playground.isRunning) {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Ассистент печатает…", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.width(8.dp))
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                    }
-                    if (playground.streamingToolStatus.isNotBlank()) {
-                        Text(playground.streamingToolStatus, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                    }
-                    if (playground.streamingReasoningText.isNotBlank()) {
-                        Text(playground.streamingReasoningText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
-                    }
-                    if (playground.streamingResponseText.isNotBlank()) {
-                        Text(playground.streamingResponseText, style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
-            }
-        }
-
-        playground.lastError?.let { err ->
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                Text(err, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
-            }
-        }
-
-        OutlinedTextField(
-            value = playground.prompt,
-            onValueChange = { txt -> onUpdate { it.copy(prompt = txt) } },
-            label = { Text("Сообщение пользователя") },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 2,
-            maxLines = 5,
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            OutlinedButton(onClick = onAttachImage) {
-                Icon(Icons.Default.AttachFile, contentDescription = null)
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    playground.attachedImageLabel ?: "Фото (Vision)",
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (playground.attachedImageBase64 != null) {
-                TextButton(onClick = onClearImage) { Text("Убрать", maxLines = 1, softWrap = false) }
-            }
-            Spacer(Modifier.weight(1f))
-            if (playground.isRunning) {
-                Button(
-                    onClick = onCancel,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) {
-                    Text("Стоп", maxLines = 1, softWrap = false)
-                }
-            } else {
-                Button(onClick = onSend) {
-                    Icon(Icons.Default.Send, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Отправить", maxLines = 1, softWrap = false)
-                }
-            }
+            Text(spec.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -1138,7 +1372,7 @@ private fun HuggingFaceBrowserDialog(
                     OutlinedTextField(
                         value = directUrl,
                         onValueChange = { directUrl = it },
-                        label = { Text("Или прямой URL .litertlm / .gguf") },
+                        label = { Text("Или прямой URL .litertlm / .tflite / .gguf") },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
@@ -1164,10 +1398,17 @@ private fun HuggingFaceBrowserDialog(
                         Text(state.selectedRepoId, style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
                         TextButton(onClick = { onSearch(query, author) }) { Text("Назад") }
                     }
+                    state.companionTokenizer?.let { tok ->
+                        Text(
+                            "Обнаружен токенизатор ${tok.rfilename} — скачается автоматически для .tflite.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (!state.isLoadingFiles && state.repoFiles.isEmpty()) {
                             item {
-                                Text("Файлы .litertlm / .task / .gguf не найдены в этом репозитории.", style = MaterialTheme.typography.bodySmall)
+                                Text("Файлы .litertlm / .task / .tflite / .gguf не найдены в этом репозитории.", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                         items(state.repoFiles) { file ->
